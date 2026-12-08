@@ -1,0 +1,848 @@
+// precedent hooks on and hooks off (A11, as GH-855's settled details change it). Precedent's entries go only in the
+// person's own Claude Code and Codex settings, only after a yes typed in a terminal, and are recognised by their
+// command shape (A11.3), so that hooks off never removes another tool's hooks. A repository's settings files are only
+// read, to report an older reminder (A11.6), and never written.
+import { randomBytes } from "node:crypto";
+import { link, lstat, mkdir, open, readFile, realpath, rename, rm, stat } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { ASSISTANTS, ASSISTANT_NAME, configFolder, foundAssistants, hookPluginPath, isAssistant, type Assistant } from "./assistants.mjs";
+import {
+  C25_ON, C26, C35, C35A, C36, C37, C38, C39, C40, C40_NONE, C62, C63D, C63E, C63F, C63I, C66, C80, C81, C81_FILE, C82, HOOK_STATUS_MESSAGE,
+} from "./copy.mjs";
+import { readInstallation, writeInstallation, type AssistantRecord, type Installation } from "./installation.mjs";
+import { HOOK_TIMEOUT_S, PROJECT_SETTINGS_MAX_BYTES, SETTINGS_WRITE_TRIES, TEMP_NAME_TRIES } from "./limits.mjs";
+import { commandLog, errorCode } from "./log.mjs";
+import { cacheDir, configDir, homeDir, logPath, type Env } from "./paths.mjs";
+import { hookPlugin, pluginKind, pluginPaths } from "./plugin.mjs";
+import { findProjectFile, realPath } from "./repository.mjs";
+import { shimPath } from "./self.mjs";
+import { isTty, questionReader, type Output, type QuestionReader } from "./terminal.mjs";
+import { sha256, writeFileAtomic } from "./write-file.mjs";
+
+// GH-1002: the assistant differences moved to `assistants.mts`; these four are re-exported so `setup.mts` and
+// `status.mts` keep their imports.
+export type { Assistant };
+export { ASSISTANTS, ASSISTANT_NAME, configFolder };
+
+/** The user settings file each assistant reads its hooks from. Every string and `status` name it as given (settled detail 41). */
+export function settingsPath(assistant: Assistant, env: Env): string {
+  return join(configFolder(assistant, env), assistant === "claude-code" ? "settings.json" : "hooks.json");
+}
+
+const isDirectory = (path: string) => stat(path).then((s) => s.isDirectory(), () => false);
+
+// ---- GH-1003: OpenCode's hook is a plugin file, not a settings file ------------------------------
+
+/** The recorded OpenCode entry and the record it belongs to, or null when there is none. */
+async function opencodeRecord(env: Env, platform: NodeJS.Platform): Promise<{ config: string; record: Installation; entry: AssistantRecord } | null> {
+  const config = configDir(env, platform);
+  const read = await readInstallation(config, env);
+  if (read.state !== "ok") return null;
+  const entry = read.record.assistants["opencode"];
+  return entry ? { config, record: read.record, entry } : null;
+}
+
+/** The hook plugin's path: the recorded one, or the one derived from the entry's scope and root. */
+const opencodeHookPath = (env: Env, entry: AssistantRecord): string =>
+  entry.plugins?.hook?.path ?? hookPluginPath("opencode", env, entry.root ?? "", entry.scope);
+
+type PluginFile = { state: "missing" } | { state: "current"; hash: string } | { state: "differs"; hash: string } | { state: "refused"; message: string };
+
+/** The hook plugin on disk, checked for the marker before anything is read from it (GH-1003 settled 11 and 12). */
+async function opencodeHookFile(path: string, bytes: Buffer): Promise<PluginFile> {
+  const info = await lstat(path).catch(() => null);
+  if (!info) return { state: "missing" };
+  if (info.isSymbolicLink()) return { state: "refused", message: C81(path) };
+  if (info.isDirectory() || !info.isFile()) return { state: "refused", message: C81_FILE(path) };
+  const text = await readFile(path, "utf8");
+  if (pluginKind(text) !== "hook") return { state: "refused", message: C80(path) };
+  const hash = sha256(Buffer.from(text, "utf8"));
+  return hash === sha256(bytes) ? { state: "current", hash } : { state: "differs", hash };
+}
+
+/** Writes the hook plugin over an existing file, refusing one whose bytes are not the record's (GH-1003 decision 9). */
+async function writeOpencodeHook(path: string, bytes: Buffer, file: PluginFile, recordedHash: string | null): Promise<{ ok: true } | { ok: false; message: string }> {
+  if (file.state === "refused") return { ok: false, message: file.message };
+  if (recordedHash !== null && file.state === "differs" && file.hash !== recordedHash) return { ok: false, message: C82(path) };
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const expected = file.state === "missing" ? undefined : file.hash;
+  const written = await writeFileAtomic(path, bytes, expected !== undefined ? { expectedHash: expected } : {});
+  if (!written.ok) return { ok: false, message: refusalText(written.refusal, path) };
+  return { ok: true };
+}
+
+/** The message for a refused plugin write, one per kind, as `installation.mts` writes it. */
+function refusalText(refusal: "symlink" | "directory" | "other" | "parent" | "changed", path: string): string {
+  if (refusal === "changed") return C82(path);
+  if (refusal === "symlink") return C81(path);
+  return C81_FILE(path);
+}
+
+// ---- the entries (A11.2) -------------------------------------------------------------------------
+
+type Moment = "session" | "prompt" | "file";
+type EventEntry = { event: string; moment: Moment; matcher?: string };
+
+/** Each assistant's events in the order they are written, and in which `status` lists them (settled detail 41). */
+const EVENTS: Record<Assistant, EventEntry[]> = {
+  "claude-code": [
+    { event: "SessionStart", moment: "session" },
+    { event: "UserPromptSubmit", moment: "prompt" },
+    { event: "PreToolUse", moment: "file", matcher: "Read|Edit|Write" },
+  ],
+  // Settled detail 21: checked against codex-rs at rust-v0.165.0, which accepts every key and event written here.
+  codex: [
+    { event: "SessionStart", moment: "session" },
+    { event: "UserPromptSubmit", moment: "prompt" },
+    { event: "PreToolUse", moment: "file", matcher: "apply_patch" },
+    { event: "PostCompact", moment: "session" },
+  ],
+  // GH-1003: OpenCode's hook is a plugin, not a JSON handler, so it has no events here; `hookStates` reports its own.
+  opencode: [],
+};
+const EVENT_ORDER = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostCompact"];
+
+/** POSIX single quoting, as shellQuote in src/lib/agent-setup.ts: each `'` becomes `'\''`. */
+const posixQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+
+/** One handler of A11.2. Claude Code's runs `node` directly with `args`, no shell; Codex's goes through the shell. */
+function handler(assistant: Assistant, moment: Moment, node: string, cli: string): Record<string, unknown> {
+  if (assistant === "claude-code") {
+    // Ruling 4: statusMessage is the last key (settled detail 20).
+    return { type: "command", command: node, args: ["--disable-warning=ExperimentalWarning", cli, "hooks", "run", moment, "--assistant", "claude-code"], timeout: HOOK_TIMEOUT_S, statusMessage: HOOK_STATUS_MESSAGE };
+  }
+  const rest = `hooks run ${moment} --assistant codex`;
+  return {
+    type: "command",
+    command: `${posixQuote(node)} --disable-warning=ExperimentalWarning ${posixQuote(cli)} ${rest}`,
+    commandWindows: `"${node}" --disable-warning=ExperimentalWarning "${cli}" ${rest}`,
+    timeout: HOOK_TIMEOUT_S,
+  };
+}
+
+type Json = Record<string, unknown>;
+type Group = Json & { hooks: unknown[] };
+
+const isPlainObject = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
+const lastSegment = (path: string) => path.split(/[\\/]/).pop() ?? "";
+const MOMENTS: readonly Moment[] = ["session", "prompt", "file"];
+/** A POSIX absolute path, or a Windows one (`C:\` or `C:/`, or `\\server`). */
+const isAbsolutePath = (p: unknown): p is string => typeof p === "string" && /^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(p);
+
+/**
+ * A11.3, as the round 2 ruling tightens it (the ticket's Security line): a handler is Precedent's only when its command
+ * is exactly what `handler()` writes for this assistant and some moment, with the node path and the CLI path as the
+ * only free values. Both must be absolute, and the CLI's basename must be exactly precedent.mjs. Claude Code: `command`
+ * is the node path and `args` is the list `handler()` writes. Codex: `command`, read with shellWords (which refuses any
+ * unquoted shell operator), is the words `handler()` writes; `commandWindows` plays no part. Other keys are not
+ * compared here: upToDate does that (settled detail 17).
+ */
+export function isPrecedentHandler(assistant: Assistant, h: unknown): boolean {
+  if (!isPlainObject(h) || h.type !== "command") return false;
+  let node: unknown;
+  let cli: unknown;
+  let actual: unknown;
+  let wanted: (moment: Moment) => unknown;
+  if (assistant === "codex") {
+    const words = typeof h.command === "string" ? shellWords(h.command) : null;
+    if (!words) return false;
+    [node, , cli] = words;
+    actual = words;
+    wanted = (m) => shellWords(String(handler("codex", m, String(node), String(cli)).command));
+  } else {
+    if (!Array.isArray(h.args)) return false;
+    node = h.command;
+    cli = h.args[1];
+    actual = h.args;
+    wanted = (m) => handler("claude-code", m, String(node), String(cli)).args;
+  }
+  if (!isAbsolutePath(node) || !isAbsolutePath(cli) || lastSegment(cli) !== "precedent.mjs") return false;
+  return MOMENTS.some((m) => isDeepStrictEqual(actual, wanted(m)));
+}
+
+/**
+ * Settled details 18 and 41: a settings file is usable when it is a plain object whose `hooks`, if present, is a plain
+ * object of lists of plain objects that each have a `hooks` list.
+ */
+function usable(v: unknown): v is Json {
+  if (!isPlainObject(v)) return false;
+  if (!Object.hasOwn(v, "hooks")) return true;
+  if (!isPlainObject(v.hooks)) return false;
+  return Object.values(v.hooks).every((groups) => Array.isArray(groups) && groups.every((g) => isPlainObject(g) && Array.isArray(g.hooks)));
+}
+
+const hooksOf = (v: Json) => (Object.hasOwn(v, "hooks") ? (v.hooks as Record<string, Group[]>) : {});
+/** Builds objects with Object.fromEntries, so a key such as `__proto__` from the file stays an ordinary key. */
+const replaceKey = (v: Json, key: string, value: unknown): Json => Object.fromEntries(Object.entries(v).map(([k, x]) => [k, k === key ? value : x]));
+
+/**
+ * Removes every Precedent handler (A11.4 step 2). Only a group or an event that this emptied is dropped, and the
+ * `hooks` key only when this emptied it (settled details 33 and 41). Untouched content keeps its key order.
+ */
+function withoutPrecedent(assistant: Assistant, v: Json): { value: Json; removed: number } {
+  let removed = 0;
+  const events: [string, Group[]][] = [];
+  for (const [event, groups] of Object.entries(hooksOf(v))) {
+    const kept: Group[] = [];
+    let touched = false;
+    for (const g of groups) {
+      const handlers = g.hooks.filter((h) => !isPrecedentHandler(assistant, h));
+      if (handlers.length === g.hooks.length) {
+        kept.push(g);
+        continue;
+      }
+      removed += g.hooks.length - handlers.length;
+      touched = true;
+      if (handlers.length > 0) kept.push(replaceKey(g, "hooks", handlers) as Group);
+    }
+    if (!(touched && kept.length === 0)) events.push([event, kept]);
+  }
+  if (removed === 0) return { value: v, removed };
+  if (events.length === 0) return { value: Object.fromEntries(Object.entries(v).filter(([k]) => k !== "hooks")), removed };
+  return { value: replaceKey(v, "hooks", Object.fromEntries(events)), removed };
+}
+
+/** A11.4 step 3: one group per event, appended to the event's list, or a new event at the end. */
+function withPrecedent(assistant: Assistant, v: Json, node: string, cli: string): Json {
+  const events = Object.entries(hooksOf(v));
+  for (const { event, moment, matcher } of EVENTS[assistant]) {
+    const group = { ...(matcher ? { matcher } : {}), hooks: [handler(assistant, moment, node, cli)] };
+    const at = events.findIndex(([e]) => e === event);
+    if (at >= 0) events[at] = [event, [...events[at][1], group]];
+    else events.push([event, [group]]);
+  }
+  const hooks = Object.fromEntries(events);
+  return Object.hasOwn(v, "hooks") ? replaceKey(v, "hooks", hooks) : Object.fromEntries([...Object.entries(v), ["hooks", hooks]]);
+}
+
+type Found = { event: string; group: Group; handler: Json };
+
+/**
+ * Every Precedent handler in the file's well-formed groups. A malformed event or group is skipped, so `status` and
+ * C-41 see the handlers of a file that writing refuses (round 1 ruling on settled detail 37).
+ */
+function precedentHandlers(assistant: Assistant, v: unknown): Found[] {
+  const found: Found[] = [];
+  const hooks = isPlainObject(v) ? v.hooks : undefined;
+  if (!isPlainObject(hooks)) return found;
+  for (const [event, groups] of Object.entries(hooks)) {
+    if (!Array.isArray(groups)) continue;
+    for (const group of groups) {
+      if (!isPlainObject(group) || !Array.isArray(group.hooks)) continue;
+      for (const h of group.hooks) if (isPrecedentHandler(assistant, h)) found.push({ event, group: group as Group, handler: h as Json });
+    }
+  }
+  return found;
+}
+
+/**
+ * Settled details 17 and 41: up to date when each event has exactly one Precedent handler, equal key for key and value
+ * for value to the one hooks on would write, in a group with A11.2's matcher (none where it gives none), and there is
+ * no other Precedent handler anywhere. Formatting and where the groups sit do not matter.
+ */
+function upToDate(assistant: Assistant, v: Json, node: string, cli: string): boolean {
+  const found = precedentHandlers(assistant, v);
+  const wanted = EVENTS[assistant];
+  if (found.length !== wanted.length) return false;
+  return wanted.every(({ event, moment, matcher }) => {
+    const here = found.filter((f) => f.event === event);
+    if (here.length !== 1) return false;
+    const { group, handler: h } = here[0];
+    const matches = matcher === undefined ? !Object.hasOwn(group, "matcher") : group.matcher === matcher;
+    return matches && isDeepStrictEqual(h, handler(assistant, moment, node, cli));
+  });
+}
+
+// ---- reading and writing the file ----------------------------------------------------------------
+
+/** A usable settings file. `real` is the file a write goes to; `bytes` and `mode` are null when it does not exist yet. */
+type Settings = { value: Json; real: string; bytes: Buffer | null; mode: number | null };
+
+const exists = (path: string) => lstat(path).then(() => true, () => false);
+
+/** The file's bytes now, or null when it is gone. */
+async function currentBytes(path: string): Promise<Buffer | null> {
+  try {
+    return await readFile(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+/**
+ * Reads a settings file through its links (settled detail 18). A missing file counts as `{}`. Null means unusable
+ * (C-39): not JSON, the wrong shape, not a regular file, or a link to a file that does not exist (settled detail 33).
+ */
+async function readSettings(given: string): Promise<Settings | null> {
+  let real: string;
+  try {
+    real = await realpath(given);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    if (await exists(given)) return null;
+    return { value: {}, real: resolve(given), bytes: null, mode: null };
+  }
+  const s = await stat(real);
+  if (!s.isFile()) return null;
+  const bytes = await readFile(real);
+  let value: unknown;
+  try {
+    value = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    return null;
+  }
+  return usable(value) ? { value, real, bytes, mode: s.mode & 0o777 } : null;
+}
+
+/**
+ * Creates a file with `wx` and the given mode (set again after the umask), writes it and syncs it to disk. A file this
+ * call created and could not finish is removed; a name that was already taken (EEXIST) is never touched.
+ */
+async function writeNew(path: string, data: string | Buffer, mode: number): Promise<void> {
+  const handle = await open(path, "wx", mode);
+  try {
+    await handle.chmod(mode);
+    await handle.writeFile(data);
+    await handle.sync();
+  } catch (err) {
+    await handle.close().catch(() => undefined);
+    await rm(path, { force: true }).catch(() => undefined);
+    throw err;
+  }
+  await handle.close();
+}
+
+/** A new, complete file at `<prefix>.<pid>.<8 hex>.tmp`; a random name that is taken is replaced by another. */
+async function writeTemporary(prefix: string, data: string | Buffer, mode: number): Promise<string> {
+  for (let tries = 1; ; tries += 1) {
+    const tmp = `${prefix}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      await writeNew(tmp, data, mode);
+      return tmp;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST" || tries >= TEMP_NAME_TRIES) throw err;
+    }
+  }
+}
+
+/**
+ * Settled details 19 and 41: `<file>.precedent.bak`, only when there is none yet. It is written complete and synced
+ * under a temporary name, then linked into place, which fails with EEXIST when a backup (or a link) is already there:
+ * that one is left alone. So a write that fails or is killed partway never leaves a short backup (round 1 finding 1).
+ */
+async function writeBackup(given: string, s: Settings): Promise<void> {
+  if (s.bytes === null || s.mode === null) return;
+  const backup = `${given}.precedent.bak`;
+  const tmp = await writeTemporary(backup, s.bytes, s.mode);
+  try {
+    await link(tmp, backup);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+  } finally {
+    await rm(tmp, { force: true });
+  }
+}
+
+type Commit = "written" | "nothing" | "unusable" | "changed";
+type CommitOptions = { backup: boolean; beforeRename?: (attempt: number) => void | Promise<void> };
+
+/**
+ * Writes `change(value)` over the file (settled details 18 and 33): backup first, then a temporary file and a rename.
+ * Just before the rename the file is read again; if another program changed it, the step starts again from the new
+ * contents, at most SETTINGS_WRITE_TRIES times in all. `change` returns null when there is nothing to change.
+ */
+async function commit(given: string, first: Settings, change: (v: Json) => Json | null, o: CommitOptions): Promise<Commit> {
+  let current: Settings | null = first;
+  for (let attempt = 1; attempt <= SETTINGS_WRITE_TRIES; attempt += 1) {
+    if (attempt > 1) current = await readSettings(given);
+    if (!current) return "unusable";
+    const next = change(current.value);
+    if (next === null) return "nothing";
+    if (o.backup) await writeBackup(given, current);
+    // Settled details 16 and 33: a missing config folder is created only now, after the yes.
+    if (current.bytes === null) await mkdir(dirname(current.real), { recursive: true, mode: 0o700 });
+    const tmp = await writeTemporary(`${current.real}.precedent`, `${JSON.stringify(next, null, 2)}\n`, current.mode ?? 0o600);
+    try {
+      await o.beforeRename?.(attempt);
+      const now = await currentBytes(current.real);
+      const same = now === null || current.bytes === null ? now === current.bytes : now.equals(current.bytes);
+      if (!same) {
+        await rm(tmp, { force: true });
+        continue;
+      }
+      await rename(tmp, current.real);
+      return "written";
+    } catch (err) {
+      await rm(tmp, { force: true }).catch(() => undefined);
+      throw err;
+    }
+  }
+  return "changed";
+}
+
+// ---- older reminders (A11.6) ---------------------------------------------------------------------
+
+/**
+ * Settled detail 25: the folder holding .precedent.json when A7.1 finds one, valid or not; otherwise the nearest folder
+ * at or above `cwd` holding `.git`; otherwise none.
+ */
+export async function repositoryRoot(cwd: string): Promise<string | null> {
+  const found = await findProjectFile(cwd);
+  if (found.kind !== "none") return found.root;
+  for (let dir = await realPath(cwd); ; dir = dirname(dir)) {
+    if (await exists(join(dir, ".git"))) return dir;
+    if (dirname(dir) === dir) return null;
+  }
+}
+
+export type Reminder = { file: string; tool: string };
+const REMINDER_TOOLS = ["get_agent_context", "get_project_brief"];
+
+/** The reminder tools a settings file names in its `mcp_tool` handlers, in the order they first appear. */
+function reminderTools(v: unknown): string[] {
+  const tools: string[] = [];
+  const hooks = isPlainObject(v) ? v.hooks : undefined;
+  if (!isPlainObject(hooks)) return tools;
+  for (const groups of Object.values(hooks)) {
+    if (!Array.isArray(groups)) continue;
+    for (const g of groups) {
+      if (!isPlainObject(g) || !Array.isArray(g.hooks)) continue;
+      for (const h of g.hooks) {
+        if (isPlainObject(h) && h.type === "mcp_tool" && typeof h.tool === "string" && REMINDER_TOOLS.includes(h.tool) && !tools.includes(h.tool)) tools.push(h.tool);
+      }
+    }
+  }
+  return tools;
+}
+
+/** A file's parsed contents, or null when it is not a regular file, is over `maxBytes`, or cannot be parsed. */
+async function parseFile(path: string, maxBytes: number): Promise<unknown> {
+  try {
+    const s = await stat(path);
+    if (!s.isFile() || s.size > maxBytes) return null;
+    return JSON.parse(await readFile(path, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Settled details 25 and 41: the repository root's three files, the two user files, and `~/.claude/settings.json`
+ * (where the older installer always wrote), each looked at once. A file that cannot be parsed is skipped. Nothing is
+ * ever written to them.
+ */
+export async function olderReminders(env: Env, cwd: string): Promise<Reminder[]> {
+  const root = await repositoryRoot(cwd);
+  const project = root ? [join(root, ".claude", "settings.json"), join(root, ".claude", "settings.local.json"), join(root, ".codex", "hooks.json")] : [];
+  const user = [settingsPath("claude-code", env), settingsPath("codex", env), join(homeDir(env), ".claude", "settings.json")];
+  const seen = new Set<string>();
+  const found: Reminder[] = [];
+  for (const [file, maxBytes] of [...project.map((f) => [f, PROJECT_SETTINGS_MAX_BYTES] as const), ...user.map((f) => [f, Infinity] as const)]) {
+    const key = await realpath(file).catch(() => resolve(file));
+    if (seen.has(key)) continue;
+    seen.add(key);
+    for (const tool of reminderTools(await parseFile(file, maxBytes))) found.push({ file, tool });
+  }
+  return found;
+}
+
+/** Each file that holds an older reminder, once, in the order found. */
+export const reminderFiles = (reminders: Reminder[]) => [...new Set(reminders.map((r) => r.file))];
+
+// ---- status (A12.2) ------------------------------------------------------------------------------
+
+export type HookState = {
+  assistant: Assistant;
+  file: string;
+  on: boolean;
+  events: string[];
+  nodePathExists: boolean | null;
+  cliPathExists: boolean | null;
+  /** Whether the assistant's config folder exists: `status` prints a C-25 line only then (settled detail 24). */
+  folderExists: boolean;
+};
+
+/** Characters that make a shell do more than run one command with its words, when they are not quoted. */
+const SHELL_OPERATORS = ";&|#<>()$`\n";
+
+/**
+ * The words of a POSIX shell command, undoing single quotes, double quotes and backslashes. Null when the quoting is
+ * unbalanced, or when the command holds an unquoted shell operator (SHELL_OPERATORS), or `$` or a backtick inside
+ * double quotes, so that it could run anything besides those words (round 2 ruling).
+ */
+export function shellWords(command: string): string[] | null {
+  const words: string[] = [];
+  let word = "";
+  let inWord = false;
+  for (let i = 0; i < command.length; i += 1) {
+    const c = command[i];
+    if (c === "'") {
+      const end = command.indexOf("'", i + 1);
+      if (end < 0) return null;
+      word += command.slice(i + 1, end);
+      inWord = true;
+      i = end;
+    } else if (c === '"') {
+      let j = i + 1;
+      for (; j < command.length && command[j] !== '"'; j += 1) {
+        if (command[j] === "\\" && j + 1 < command.length && '"\\$`'.includes(command[j + 1])) j += 1;
+        else if (command[j] === "$" || command[j] === "`") return null;
+        word += command[j];
+      }
+      if (j >= command.length) return null;
+      inWord = true;
+      i = j;
+    } else if (SHELL_OPERATORS.includes(c)) {
+      return null;
+    } else if (c === "\\") {
+      if (i + 1 >= command.length || command[i + 1] === "\n") return null;
+      word += command[i + 1];
+      inWord = true;
+      i += 1;
+    } else if (/\s/.test(c)) {
+      if (inWord) words.push(word);
+      word = "";
+      inWord = false;
+    } else {
+      word += c;
+      inWord = true;
+    }
+  }
+  if (inWord) words.push(word);
+  return words;
+}
+
+/** The node and CLI paths a Precedent handler names: Claude Code's `command` and `args`, Codex's quoted `command`. */
+function handlerPaths(assistant: Assistant, h: Json): { node: string | null; cli: string | null } {
+  const words = assistant === "claude-code"
+    ? [h.command, ...(Array.isArray(h.args) ? h.args : [])]
+    : shellWords(String(h.command)) ?? [];
+  const node = typeof words[0] === "string" && words[0] ? words[0] : null;
+  const cli = words.slice(1).find((w): w is string => typeof w === "string" && lastSegment(w) === "precedent.mjs") ?? null;
+  return { node, cli };
+}
+
+const pathExists = (path: string | null) => (path ? stat(path).then(() => true, () => false) : Promise.resolve(false));
+
+/**
+ * Settled details 23, 37 and 41: both assistants, Claude Code then Codex, and (GH-1003) OpenCode. `on` when the file
+ * holds at least one Precedent handler; `events` in A11.2's order; a path field is false when any handler's path is
+ * gone, and null when hooks are off. A file that cannot be read or parsed is off; a malformed group in one that parses
+ * is skipped. For OpenCode `file` is the hook plugin, `events` is its one moment, and the paths come from the file's
+ * own constants (settled 7). `record` is the installation record, which tells OpenCode where its plugin is.
+ */
+export async function hookStates(env: Env, record?: Installation | null): Promise<HookState[]> {
+  return Promise.all(ASSISTANTS.map(async (assistant): Promise<HookState> => {
+    if (assistant === "opencode") {
+      const entry = record?.assistants["opencode"];
+      const file = entry ? opencodeHookPath(env, entry) : hookPluginPath("opencode", env, "", "user");
+      const folderExists = await isDirectory(configFolder(assistant, env));
+      const off: HookState = { assistant, file, on: false, events: [], nodePathExists: null, cliPathExists: null, folderExists };
+      const text = await readFile(file, "utf8").catch(() => null);
+      if (text === null || pluginKind(text) !== "hook") return off;
+      const paths = pluginPaths(text);
+      return { ...off, on: true, events: ["UserPromptSubmit"], nodePathExists: paths ? await pathExists(paths.node) : null, cliPathExists: paths ? await pathExists(paths.cli) : null };
+    }
+    const file = settingsPath(assistant, env);
+    const folderExists = await isDirectory(configFolder(assistant, env));
+    const off: HookState = { assistant, file, on: false, events: [], nodePathExists: null, cliPathExists: null, folderExists };
+    // Any file that parses: the handlers of its well-formed groups count, even when writing would refuse the file.
+    // parseFile checks for a regular file first, so a FIFO or a folder at the path never blocks status.
+    const value = await parseFile(file, Infinity);
+    const found = precedentHandlers(assistant, value);
+    if (found.length === 0) return off;
+    const events = [...new Set(found.map((f) => f.event))];
+    events.sort((a, b) => rank(a) - rank(b));
+    const paths = found.map((f) => handlerPaths(assistant, f.handler));
+    const nodes = await Promise.all(paths.map((p) => pathExists(p.node)));
+    const clis = await Promise.all(paths.map((p) => pathExists(p.cli)));
+    return { ...off, on: true, events, nodePathExists: nodes.every(Boolean), cliPathExists: clis.every(Boolean) };
+  }));
+}
+
+/** A11.2's events first, in order, then any other event a Precedent handler sits under. */
+const rank = (event: string) => (EVENT_ORDER.includes(event) ? EVENT_ORDER.indexOf(event) : EVENT_ORDER.length);
+
+// ---- the commands --------------------------------------------------------------------------------
+
+export type HooksOnOptions = {
+  env: Env;
+  stdin: NodeJS.ReadableStream;
+  stdout: Output;
+  stderr: Output;
+  /** The working folder, for the repository's older reminders. */
+  cwd: string;
+  cliVersion: string;
+  /** The real paths of the running precedent.mjs and of node (settled detail 29). Nothing on the command line sets them. */
+  cliPath: string;
+  nodePath: string;
+  /** --assistant, as typed. */
+  assistant?: string;
+  /**
+   * GH-1002: the settings file to write, when it is not the one the environment names. `setup` and `upgrade` pass a
+   * recorded path here. Defaults to `settingsPath(assistant, env)`.
+   */
+  file?: string;
+  /**
+   * GH-1002: a reader already open on the same stdin, so `setup`'s plan question and the hook questions share one
+   * buffer (a pre-typed answer for a later question is kept for it). Without it, one is made and closed here.
+   */
+  reader?: QuestionReader;
+  now?: () => Date;
+  platform?: NodeJS.Platform;
+  /** Called just before each rename, for the test of the re-read (settled detail 41). */
+  beforeRename?: (attempt: number) => void | Promise<void>;
+};
+
+export type HooksOffOptions = Omit<HooksOnOptions, "stdin" | "cliPath" | "nodePath" | "cwd">;
+
+/** What `setup` needs from its hooks step: the exit code, and whether a settings file could not be used or written (settled detail 12). */
+export type HooksOnResult = { exit: number; fileFailed: boolean };
+
+type Line = (outcome: string, code?: string) => Promise<void>;
+type Report = { out: (text: string) => void; err: (text: string) => void; line: Line; logFile: string };
+
+/**
+ * What one assistant's write ends in, the same for hooks on and off: the lines printed and logged. `done` is printed
+ * when the file was written (`written`) or needed no change (`nothing`). Resolves true when the step failed (exit 1).
+ */
+async function reportWrite(result: Commit | Error, given: string, done: { written: string[]; nothing: string }, r: Report): Promise<boolean> {
+  if (result instanceof Error) {
+    r.err(C62(r.logFile));
+    await r.line("error", errorCode(result));
+    return true;
+  }
+  if (result === "unusable") {
+    r.err(C39(given));
+    await r.line("invalid_file");
+    return true;
+  }
+  if (result === "changed") {
+    // Settled details 18 and 33: another program kept changing the file; it is left as that program wrote it.
+    r.err(C62(r.logFile));
+    await r.line("error", "changed");
+    return true;
+  }
+  if (result === "nothing") {
+    r.out(done.nothing);
+    await r.line("unchanged");
+    return false;
+  }
+  for (const text of done.written) r.out(text);
+  await r.line("written");
+  return false;
+}
+
+/** The step's result, or the error it threw, so reportWrite handles both. */
+const attempt = (step: () => Promise<Commit>): Promise<Commit | Error> => step().catch((e: unknown) => (e instanceof Error ? e : new Error(String(e))));
+
+/** `precedent hooks on [--assistant <name>]`. */
+export async function hooksOn(o: HooksOnOptions): Promise<number> {
+  return (await runHooksOn(o)).exit;
+}
+
+/**
+ * `hooks on`, in settled detail 15's order: an unknown --assistant, a CLI that is not built, no assistant found; then
+ * C-26 for each older reminder; then each assistant in turn. The exit code is the first that is not 0.
+ */
+export async function runHooksOn(o: HooksOnOptions): Promise<HooksOnResult> {
+  const platform = o.platform ?? process.platform;
+  const cache = cacheDir(o.env, platform);
+  const log = commandLog(cache, "hooks on", o.cliVersion, o.now ?? (() => new Date()));
+  const out = (text: string) => o.stdout.write(`${text}\n`);
+  const err = (text: string) => o.stderr.write(`${text}\n`);
+
+  if (o.assistant !== undefined && !isAssistant(o.assistant)) {
+    err(C63E(o.assistant));
+    return { exit: 2, fileFailed: false };
+  }
+  // Settled detail 29: "under a dist folder" means the file's own folder is named dist. GH-1005 D1: the stable shim
+  // this environment records, `<config>/bin/precedent.mjs`, is a built CLI too.
+  if (basename(dirname(o.cliPath)) !== "dist" && o.cliPath !== shimPath(configDir(o.env, o.platform ?? process.platform))) {
+    err(C63F);
+    await log.line("refused", "not_built");
+    return { exit: 2, fileFailed: false };
+  }
+  const chosen = o.assistant !== undefined ? [o.assistant as Assistant] : await foundAssistants(o.env, platform);
+  if (chosen.length === 0) {
+    err(C63D);
+    await log.line("refused", "no_assistant");
+    return { exit: 2, fileFailed: false };
+  }
+  for (const file of reminderFiles(await olderReminders(o.env, o.cwd))) out(C26(file));
+
+  const terminal = isTty(o.stdin) && isTty(o.stdout);
+  let reader: QuestionReader | null = o.reader ?? null;
+  const ownsReader = o.reader === undefined;
+  let introduced = false;
+  let toldNoTerminal = false;
+  let exit = 0;
+  let fileFailed = false;
+  const fail = (code: number, file = false) => {
+    if (exit === 0) exit = code;
+    if (file) fileFailed = true;
+  };
+  try {
+    for (const assistant of chosen) {
+      const name = ASSISTANT_NAME[assistant];
+      const line: Line = (outcome, code) => log.line(outcome, code, undefined, { assistant });
+      const report: Report = { out, err, line, logFile: logPath(cache) };
+      if (assistant === "opencode") {
+        // GH-1003 settled 5: without a record there is nowhere to place the hook. An explicit --assistant refuses;
+        // a bare run reports it and goes on with the other assistants.
+        const found = await opencodeRecord(o.env, platform);
+        if (!found) {
+          if (o.assistant !== undefined) { err(C63I); await line("refused", "no_record"); fail(1); }
+          else { out(C63I); await line("skipped", "no_record"); }
+          continue;
+        }
+        const path = opencodeHookPath(o.env, found.entry);
+        const bytes = Buffer.from(hookPlugin({ nodePath: o.nodePath, cliPath: o.cliPath }), "utf8");
+        const recordedHash = found.entry.plugins?.hook?.sha256 ?? null;
+        const hookFile = await opencodeHookFile(path, bytes);
+        // File first, then the record; a record write failure removes the file it just wrote (settled 6).
+        const save = async (hash: string): Promise<boolean> => {
+          found.entry.hooks.installed = true;
+          found.entry.plugins = { ...found.entry.plugins!, hook: { path, sha256: hash } };
+          try {
+            await writeInstallation(found.config, found.record);
+            return true;
+          } catch {
+            err(C62(logPath(cache)));
+            await line("error", "record");
+            return false;
+          }
+        };
+        if (hookFile.state === "current") {
+          const already = found.entry.hooks.installed && found.entry.plugins?.hook?.path === path && found.entry.plugins.hook.sha256 === hookFile.hash;
+          if (!already && !(await save(hookFile.hash))) { fail(1, true); continue; }
+          out(C25_ON(name, path));
+          await line("unchanged");
+          continue;
+        }
+        if (hookFile.state === "refused") { err(hookFile.message); await line("invalid_file"); fail(1, true); continue; }
+        if (!terminal) {
+          if (!toldNoTerminal) err(C37);
+          toldNoTerminal = true;
+          await line("refused", "no_tty");
+          fail(8);
+          continue;
+        }
+        if (!introduced) o.stdout.write(`${C35A("opencode")}\n\n`);
+        introduced = true;
+        reader ??= questionReader(o.stdin);
+        if (!(await reader.ask(C35(name, path), o.stdout))) { err(C38); await line("declined"); fail(8); continue; }
+        const written = await writeOpencodeHook(path, bytes, hookFile, recordedHash);
+        if (!written.ok) { err(written.message); await line("invalid_file"); fail(1, true); continue; }
+        if (!(await save(sha256(bytes)))) { await rm(path, { force: true }).catch(() => undefined); fail(1, true); continue; }
+        out(C66(name, path));
+        await line("written");
+        continue;
+      }
+      const given = o.file ?? settingsPath(assistant, o.env);
+      const written = { written: assistant === "codex" ? [C66(name, given), C36] : [C66(name, given)], nothing: C25_ON(name, given) };
+      try {
+        const read = await readSettings(given);
+        if (!read || upToDate(assistant, read.value, o.nodePath, o.cliPath)) {
+          if (await reportWrite(read ? "nothing" : "unusable", given, written, report)) fail(1, true);
+          continue;
+        }
+        if (!terminal) {
+          if (!toldNoTerminal) err(C37);
+          toldNoTerminal = true;
+          await line("refused", "no_tty");
+          fail(8);
+          continue;
+        }
+        if (!introduced) o.stdout.write(`${C35A(assistant)}\n\n`);
+        introduced = true;
+        reader ??= questionReader(o.stdin);
+        if (!(await reader.ask(C35(name, given), o.stdout))) {
+          err(C38);
+          await line("declined");
+          fail(8);
+          continue;
+        }
+        const change = (v: Json) => (upToDate(assistant, v, o.nodePath, o.cliPath) ? null : withPrecedent(assistant, withoutPrecedent(assistant, v).value, o.nodePath, o.cliPath));
+        const result = await attempt(() => commit(given, read, change, { backup: true, beforeRename: o.beforeRename }));
+        if (await reportWrite(result, given, written, report)) fail(1, true);
+      } catch (e) {
+        await reportWrite(e instanceof Error ? e : new Error(String(e)), given, written, report);
+        fail(1, true);
+      }
+    }
+  } finally {
+    if (ownsReader) reader?.close();
+  }
+  return { exit, fileFailed };
+}
+
+/** `precedent hooks off [--assistant <name>]`: asks nothing, needs no terminal, writes no backup and creates nothing (settled detail 34). */
+export async function hooksOff(o: HooksOffOptions): Promise<number> {
+  const platform = o.platform ?? process.platform;
+  const cache = cacheDir(o.env, platform);
+  const log = commandLog(cache, "hooks off", o.cliVersion, o.now ?? (() => new Date()));
+  const out = (text: string) => o.stdout.write(`${text}\n`);
+  const err = (text: string) => o.stderr.write(`${text}\n`);
+
+  if (o.assistant !== undefined && !isAssistant(o.assistant)) {
+    err(C63E(o.assistant));
+    return 2;
+  }
+  const chosen = o.assistant !== undefined ? [o.assistant as Assistant] : await foundAssistants(o.env, platform);
+  if (chosen.length === 0) {
+    err(C63D);
+    await log.line("refused", "no_assistant");
+    return 2;
+  }
+  let exit = 0;
+  for (const assistant of chosen) {
+    const line: Line = (outcome, code) => log.line(outcome, code, undefined, { assistant });
+    if (assistant === "opencode") {
+      // GH-1003 decision 9 and settled 5: the hook plugin is removed under its marker and, when the record names one,
+      // its hash. Without a record, an explicit --assistant refuses and a bare run reports and goes on.
+      const found = await opencodeRecord(o.env, platform);
+      if (!found) {
+        if (o.assistant !== undefined) { err(C63I); await line("refused", "no_record"); exit ||= 1; }
+        else { out(C63I); await line("skipped", "no_record"); }
+        continue;
+      }
+      const path = opencodeHookPath(o.env, found.entry);
+      const info = await lstat(path).catch(() => null);
+      if (!info) { out(C40_NONE(path)); await line("unchanged"); continue; }
+      if (info.isSymbolicLink()) { err(C81(path)); await line("invalid_file"); exit ||= 1; continue; }
+      if (info.isDirectory() || !info.isFile()) { err(C81_FILE(path)); await line("invalid_file"); exit ||= 1; continue; }
+      const text = await readFile(path, "utf8");
+      if (pluginKind(text) !== "hook") { err(C80(path)); await line("invalid_file"); exit ||= 1; continue; }
+      const recorded = found.entry.plugins?.hook;
+      if (recorded && sha256(Buffer.from(text, "utf8")) !== recorded.sha256) { err(C82(path)); await line("invalid_file"); exit ||= 1; continue; }
+      try {
+        await rm(path, { force: true });
+        if (found.entry.plugins) delete found.entry.plugins.hook;
+        found.entry.hooks.installed = false;
+        await writeInstallation(found.config, found.record);
+      } catch (e) {
+        await reportWrite(e instanceof Error ? e : new Error(String(e)), path, { written: [], nothing: "" }, { out, err, line, logFile: logPath(cache) });
+        exit ||= 1;
+        continue;
+      }
+      out(C40(path));
+      await line("written");
+      continue;
+    }
+    const given = o.file ?? settingsPath(assistant, o.env);
+    const change = (v: Json) => {
+      const r = withoutPrecedent(assistant, v);
+      return r.removed > 0 ? r.value : null;
+    };
+    const result = await attempt(async () => {
+      const read = await readSettings(given);
+      if (!read) return "unusable";
+      return change(read.value) === null ? "nothing" : commit(given, read, change, { backup: false, beforeRename: o.beforeRename });
+    });
+    if (await reportWrite(result, given, { written: [C40(given)], nothing: C40_NONE(given) }, { out, err, line, logFile: logPath(cache) })) exit ||= 1;
+  }
+  return exit;
+}

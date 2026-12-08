@@ -1,0 +1,8 @@
+{
+  "compilerOptions": {
+    "target": "ES2022", "module": "nodenext", "moduleResolution": "nodenext",
+    "strict": true, "outDir": "dist", "rootDir": "src", "types": ["node"],
+    "declaration": false, "sourceMap": false, "skipLibCheck": true
+  },
+  "include": ["src/**/*.mts"]
+}

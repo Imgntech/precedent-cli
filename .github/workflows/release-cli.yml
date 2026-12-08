@@ -1,0 +1,66 @@
+# GH-1005: the release workflow of the public Imgntech/precedent-cli repository. `scripts/export-cli.mjs` copies it there
+# as .github/workflows/release-cli.yml, so it is reviewed and tested in this private repository.
+#
+# Publish from ubuntu-latest only: npm rejects a trusted publish from a self-hosted runner with
+# "E422 Unsupported GitHub Actions runner environment: self-hosted", and Blacksmith runners present as self-hosted.
+# Publishing uses trusted publishing (OIDC), so there is no NODE_AUTH_TOKEN and no secret.
+name: Release CLI
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version to publish; it must equal package.json
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # The CLI has no runtime dependencies, so typescript and @types/node are installed for the build only. Their
+      # versions are pinned exactly, and a test fails when either differs from what pnpm-lock.yaml resolves.
+      - name: Build
+        run: |
+          npm install --no-save --ignore-scripts typescript@5.9.3 @types/node@24.13.3
+          npx tsc -p tsconfig.json
+      - name: Refuse a version that is not the input
+        env:
+          WANT: ${{ inputs.version }}
+        run: |
+          HAVE="$(node -p "require('./package.json').version")"
+          if [ "$HAVE" != "$WANT" ]; then
+            echo "package.json is $HAVE, the input is $WANT" >&2
+            exit 1
+          fi
+      - name: Refuse a file outside the allow-list
+        run: |
+          npm pack --dry-run --json > pack.json
+          node -e '
+            const [packed] = require("./pack.json");
+            const allowed = new Set(["package.json", "LICENSE", "README.md"]);
+            const files = packed.files.map((f) => f.path);
+            const stray = files.filter((path) => !allowed.has(path) && !path.startsWith("dist/"));
+            if (stray.length) { console.error(`unexpected files: ${stray.join(", ")}`); process.exit(1); }
+            if (!files.includes("dist/precedent.mjs")) { console.error("dist/precedent.mjs is missing"); process.exit(1); }
+          '
+      - name: Refuse a built CLI that reports another version
+        env:
+          WANT: ${{ inputs.version }}
+        run: |
+          HAVE="$(node dist/precedent.mjs --version)"
+          if [ "$HAVE" != "$WANT" ]; then
+            echo "the built CLI reports $HAVE, the input is $WANT" >&2
+            exit 1
+          fi
+      - name: Publish with provenance
+        run: npm publish --provenance --access public
