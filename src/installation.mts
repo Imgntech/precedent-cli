@@ -15,8 +15,8 @@ import {
   SERVER_NAME, hookPluginPath, serverPluginPath, skillPath, type Assistant, type Scope,
 } from "./assistants.mjs";
 import {
-  C62, C63C, C74, C74_CURRENT, C75, C75_SILENT, C75_TIMEOUT, C75_UNSAFE, C76, C78, C79, C80, C81, C81_FILE, C81_PARENT, C82, C83, C84,
-  C84_UNKNOWN, C85, C86, C89, C91, C92, C97, C99,
+  C62, C63C, C74, C74_CURRENT, C75, C75_SILENT, C75_TIMEOUT, C75_UNSAFE, C76, C78, C79, C80, C81, C81_FILE, C81_PARENT, C82, C83,
+  C85, C86, C89, C91, C92, C97, C99,
 } from "./copy.mjs";
 import { hooksOff, runHooksOn, settingsPath } from "./hooks-install.mjs";
 import { request } from "./http.mjs";
@@ -25,7 +25,8 @@ import { commandLog } from "./log.mjs";
 import { cacheDir, configDir, logPath, type Env } from "./paths.mjs";
 import { hookPlugin, pluginKind, serverPlugin, type PluginKind } from "./plugin.mjs";
 import { parseDeployment } from "./sign-in.mjs";
-import type { Output } from "./terminal.mjs";
+import { type Output } from "./terminal.mjs";
+import { colourOn, line } from "./style.mjs";
 import { sha256, writeFileAtomic, type WriteRefusal } from "./write-file.mjs";
 
 // ---- the record ----------------------------------------------------------------------------------
@@ -320,7 +321,10 @@ export async function readMcpEntry(assistant: Assistant, env: Env, cwd: string, 
 
 // ---- shared reporting ----------------------------------------------------------------------------
 
-/** Where each kind of line goes: the plan, progress, prompts and errors to stderr; outcomes to stdout, or stderr under --json. */
+/**
+ * Where each kind of line goes: the plan, progress, prompts and errors to stderr; outcomes to stdout, or stderr under
+ * --json. In setup's interactive flow (GH-1015) a clack-backed Human draws them all on stderr instead.
+ */
 export type Human = {
   json: boolean;
   stdout: Output;
@@ -330,14 +334,17 @@ export type Human = {
   err(text: string): void;
 };
 
-export function humanFor(o: { stdout: Output; stderr: Output; json?: boolean }): Human {
+export function humanFor(o: { stdout: Output; stderr: Output; json?: boolean; env: Env }): Human {
+  // GH-1014: colour is decided per stream. Under --json every human line goes to stderr, so it takes stderr's colour.
+  const stdoutOn = colourOn(o.stdout, o.env);
+  const stderrOn = colourOn(o.stderr, o.env);
   return {
     json: o.json === true,
     stdout: o.stdout,
     stderr: o.stderr,
-    progress: (text) => void o.stderr.write(`${text}\n`),
-    outcome: (text) => void (o.json ? o.stderr : o.stdout).write(`${text}\n`),
-    err: (text) => void o.stderr.write(`${text}\n`),
+    progress: (text) => void o.stderr.write(`${line("progress", text, stderrOn)}\n`),
+    outcome: (text) => void (o.json ? o.stderr : o.stdout).write(`${line("outcome", text, o.json ? stderrOn : stdoutOn)}\n`),
+    err: (text) => void o.stderr.write(`${line("error", text, stderrOn)}\n`),
   };
 }
 
@@ -391,13 +398,35 @@ async function refreshPlugin(kind: PluginKind, rec: PluginRecord, bytes: Buffer,
 
 // ---- install -------------------------------------------------------------------------------------
 
-export type PlanAssistant = { id: Assistant; scope: Scope; hooks: boolean };
+export type PlanAssistant = {
+  id: Assistant;
+  scope: Scope;
+  hooks: boolean;
+  /**
+   * GH-1015 item 5: set when a live connection at another address will be replaced, to that endpoint, or null when
+   * the address could not be read. Absent when there is no connection to replace. It reaches `--json`'s plan.
+   */
+  replaces?: string | null;
+};
 export type InstallPlan = { assistants: PlanAssistant[] };
+
+/**
+ * GH-1015 item 5: the endpoint of a live connection at another address, null when it exists but has no readable
+ * address, or undefined when it is ours or there is no entry. A connection at our own address is never replaced.
+ */
+export function replacementOf(mcp: McpRead, ourUrl: string): string | null | undefined {
+  if (mcp.kind !== "present" || mcp.endpoint === ourUrl) return undefined;
+  return mcp.endpoint;
+}
 
 export type InstallOptions = {
   env: Env;
   cwd: string;
-  /** The repository root for project scope: `Repository.root` when a `.precedent.json` was found, else the working folder. */
+  /**
+   * The repository root for project scope (GH-1015 item 2): the folder holding `.precedent.json`, else the git
+   * top-level folder `projectRoot` returns. Setup refuses a project-scope run with neither with C-107, so there is no
+   * working-folder fallback.
+   */
   root: string;
   cliVersion: string;
   deployment: string;
@@ -407,6 +436,11 @@ export type InstallOptions = {
   plan: InstallPlan;
   human: Human;
   platform: NodeJS.Platform;
+  /**
+   * GH-1015 item 5: the live MCP entry for each chosen assistant, read once by the caller (setup), so the plan and the
+   * removal agree and no second `mcp get` runs. Absent, each entry is read here as before.
+   */
+  live?: ReadonlyMap<Assistant, McpRead>;
   /** How long a client command may run before it is killed; tests pass a short one. */
   clientTimeoutMs?: number;
 };
@@ -447,8 +481,10 @@ async function deleteAbandonedSkill(path: string, recordedSha256: string, human:
 
 /**
  * Installs the skill and the connection for each chosen assistant, in the order settled detail 2 gives: read and
- * validate the bundle; refuse before any write for a foreign connection or an unmanaged skill; write the skill and
- * record it with `owned: false`; run `mcp add` only when no entry was found, then set `owned: true`.
+ * validate the bundle; refuse before any write for an unmanaged skill; write the skill and record it with `owned:
+ * false`; then, when no entry was found, run `mcp add` and set `owned: true`. A live connection at another address is
+ * replaced rather than refused (GH-1015 item 5): the client's `mcp remove` runs first, before this assistant's skill is
+ * written, then the usual `mcp add`. A failing remove stops with C-75 and leaves the entry in place.
  */
 export async function installPlan(o: InstallOptions): Promise<InstallOutcome> {
   const config = configDir(o.env);
@@ -491,6 +527,10 @@ export async function installPlan(o: InstallOptions): Promise<InstallOutcome> {
     plugins: PluginPre[];
     /** GH-1003: the recorded OpenCode plugin files an earlier scope or root left behind, to delete. */
     stale: { kind: PluginKind; path: string }[];
+    /** GH-1015 item 5: the live MCP entry, read once by the caller; empty for OpenCode. */
+    mcp: McpRead;
+    /** GH-1015 item 5: the endpoint a live connection at another address holds, or null when unreadable. */
+    replaces: string | null | undefined;
   };
   const pre: Pre[] = [];
   for (const plan of o.plan.assistants) {
@@ -546,18 +586,18 @@ export async function installPlan(o: InstallOptions): Promise<InstallOutcome> {
           stale.push({ kind, path: recorded.path });
         }
       }
-      pre.push({ plan, path: chosen, hash, exists: info !== null, entry: true, binary: "", plugins: pluginPaths, stale });
+      pre.push({ plan, path: chosen, hash, exists: info !== null, entry: true, binary: "", plugins: pluginPaths, stale, mcp: { kind: "absent" }, replaces: undefined });
       continue;
     }
     const binary = await binaryOnPath(plan.id, o.env, o.platform);
     if (!binary) return fail("binary", C78(ASSISTANT_NAME[plan.id], configFolder(plan.id, o.env), BINARY[plan.id]));
-    const mcp = await readMcpEntry(plan.id, o.env, o.cwd, o.platform, o.clientTimeoutMs);
+    // GH-1015 item 5: the caller (setup) reads the live entry once and hands it here, so no second `mcp get` runs. A
+    // connection at another address is replaced below, not refused.
+    const mcp = o.live?.get(plan.id) ?? (await readMcpEntry(plan.id, o.env, o.cwd, o.platform, o.clientTimeoutMs));
     if (mcp.kind === "no-binary") return fail("binary", C78(ASSISTANT_NAME[plan.id], configFolder(plan.id, o.env), BINARY[plan.id]));
     if (mcp.kind === "error") return fail("mcp", C75(ASSISTANT_NAME[plan.id], mcp.message));
-    if (mcp.kind === "present") {
-      if (mcp.endpoint === null) return fail("mcp", C84_UNKNOWN);
-      if (mcp.endpoint !== ourUrl) return fail("mcp", C84(mcp.endpoint));
-    }
+    const replaces = replacementOf(mcp, ourUrl);
+    if (replaces !== undefined) plan.replaces = replaces;
     const path = skillPath(plan.id, o.env, projRoot, plan.scope);
     const info = await lstat(path).catch(() => null);
     let hash: string | null = null;
@@ -569,7 +609,7 @@ export async function installPlan(o: InstallOptions): Promise<InstallOutcome> {
       if (!known) return fail("skill", C80(path));
       if (hash !== known.sha256) return fail("skill", C82(path));
     }
-    pre.push({ plan, path, hash, exists: info !== null, entry: mcp.kind === "present", binary, plugins: [], stale: [] });
+    pre.push({ plan, path, hash, exists: info !== null, entry: mcp.kind === "present", binary, plugins: [], stale: [], mcp, replaces });
   }
 
   const files: { path: string; sha256: string }[] = [];
@@ -585,6 +625,18 @@ export async function installPlan(o: InstallOptions): Promise<InstallOutcome> {
     // GH-1007 (item 2): the abandoned old skill file and its recorded hash, deleted only after the record write below
     // has succeeded, so a failed write leaves the old skill on disk and the assistant keeps a skill.
     let abandoned: { path: string; sha256: string } | null = null;
+    // GH-1015 item 5: a connection at another address is removed first, before anything else is written for this
+    // assistant, through the client's own command and only for the server named precedent. A failure stops with C-75
+    // and leaves the entry in place.
+    if (item.replaces !== undefined) {
+      const command = mcpRemove(id, SERVER_NAME, item.mcp.kind === "present" ? item.mcp.scope : null);
+      const argv = command && clientArgv(o.platform, item.binary, command);
+      if (!command || !argv) return fail("mcp", C75(ASSISTANT_NAME[id], C75_UNSAFE), { record, files, commands, bundleVersion: bundle.version });
+      commands.push(command);
+      const removed = await run(argv, o.env, o.cwd, o.clientTimeoutMs);
+      if (removed.code !== 0) return fail("mcp", C75(ASSISTANT_NAME[id], removed.stderr.trim() || C75_SILENT), { record, files, commands, bundleVersion: bundle.version });
+      did = true;
+    }
     if (item.hash !== skillHash) {
       // The writer refuses a parent that is not a directory, so the skill's own folder is created first (0700, like
       // hooks on), after every refusal above has been checked and the plan confirmed.
@@ -649,7 +701,8 @@ export async function installPlan(o: InstallOptions): Promise<InstallOutcome> {
     // GH-1007 (item 2): the record now names the new path, so the abandoned file may go. It is deleted only when it is
     // still the plain regular file Precedent wrote; otherwise it is left in place and reported with C-91.
     if (abandoned) await deleteAbandonedSkill(abandoned.path, abandoned.sha256, o.human);
-    if (!item.entry) {
+    // GH-1015 item 5: an absent entry is added, and so is one just removed, so the replacement lands on our endpoint.
+    if (!item.entry || item.replaces !== undefined) {
       // `commands` records the logical command (`["claude", "mcp", "add", ...]`), as the JSON shape names it, not the
       // resolved path, so the output carries no home path.
       const command = mcpAdd(id, ourUrl, item.plan.scope)!;
@@ -707,10 +760,20 @@ export type UninstallOptions = {
   beforeRename?: (attempt: number) => void | Promise<void>;
 };
 
-/** A buffer for a command's output that is printed later. */
-function buffer(): Output & { text: string } {
+/**
+ * A buffer for a command's output that is printed later. It passes through the destination's `isTTY` and `columns`, so
+ * the lines a buffered command styles for itself, and a clack prompt sized for it, match the stream they are later
+ * written to, rather than printing plain on a terminal (GH-1014; setup's sync, GH-1015).
+ */
+export function bufferOutput(stream: Output): Output & { text: string; isTTY?: boolean; columns?: number } {
+  const source = stream as { isTTY?: boolean; columns?: number };
   let text = "";
-  return { write: (chunk: string) => { text += chunk; return true; }, get text() { return text; } };
+  return {
+    get isTTY() { return source.isTTY; },
+    get columns() { return source.columns; },
+    write: (chunk: string) => { text += chunk; return true; },
+    get text() { return text; },
+  };
 }
 
 const planJson = (record: Installation) =>
@@ -742,7 +805,7 @@ export async function upgrade(o: UpgradeOptions): Promise<number> {
   const platform = o.platform ?? process.platform;
   const human = humanFor(o);
   const config = configDir(o.env);
-  const log = commandLog(cacheDir(o.env, platform), "upgrade", o.cliVersion, o.now ?? (() => new Date()));
+  const log = commandLog(cacheDir(o.env, platform), "upgrade", o.cliVersion, o.now ?? (() => new Date()), o.env);
   const files: { path: string; sha256: string }[] = [];
   const commands: string[][] = [];
   const emit = (ok: boolean, deployment: string | null, bundleVersion: string | null, record: Installation | null, error: { code: string; message: string } | null) =>
@@ -926,7 +989,7 @@ export async function upgrade(o: UpgradeOptions): Promise<number> {
         // Every hook line and prompt goes to stderr, so stdout carries only this run's outcomes (settled ruling 3).
         const result = await runHooksOn({
           env: o.env, stdin: o.stdin, stdout: o.stderr, stderr: o.stderr, cwd: o.cwd, cliVersion: o.cliVersion,
-          cliPath: hookCli, nodePath: o.nodePath, now: o.now, platform, assistant: id, file: entry.hooks.file, beforeRename: o.beforeRename, reader: undefined,
+          cliPath: hookCli, nodePath: o.nodePath, now: o.now, platform, assistant: id, file: entry.hooks.file, beforeRename: o.beforeRename,
         });
         if (result.fileFailed) hooksFailed = true;
       }
@@ -956,7 +1019,7 @@ export async function uninstall(o: UninstallOptions): Promise<number> {
   const platform = o.platform ?? process.platform;
   const human = humanFor(o);
   const config = configDir(o.env);
-  const log = commandLog(cacheDir(o.env, platform), "uninstall", o.cliVersion, o.now ?? (() => new Date()));
+  const log = commandLog(cacheDir(o.env, platform), "uninstall", o.cliVersion, o.now ?? (() => new Date()), o.env);
   const files: { path: string; sha256: string }[] = [];
   const commands: string[][] = [];
   const emit = (ok: boolean, record: Installation | null, error: { code: string; message: string } | null) =>
@@ -1027,8 +1090,8 @@ export async function uninstall(o: UninstallOptions): Promise<number> {
     }
 
     // Hooks off first, so a failure leaves everything else in place. Its output is kept and printed after the record goes.
-    const hooksOutput = buffer();
-    const hooksErrors = buffer();
+    const hooksOutput = bufferOutput(o.json ? o.stderr : o.stdout);
+    const hooksErrors = bufferOutput(o.stderr);
     for (const id of known) {
       const entry = record.assistants[id];
       if (!entry.hooks.installed) continue;

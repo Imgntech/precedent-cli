@@ -3,13 +3,14 @@
 // Windows), so a hook never runs `npx` and never touches the npm cache. `upgrade` replaces that copy from the
 // registry, and `uninstall` removes it, the launcher, and the one PATH line this CLI added.
 import { spawnSync } from "node:child_process";
-import { chmod, cp, lstat, mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { chmod, cp, lstat, mkdir, readFile, readdir, rename, rm, rmdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { C81, C81_FILE, C82, C97, C98 } from "./copy.mjs";
+import { C81, C81_FILE, C82, C97, C98, C100, C101 } from "./copy.mjs";
 import { CLI_DOWNLOAD_TIMEOUT_MS, VERSION_CHECK_INTERVAL_MS } from "./limits.mjs";
 import { cacheDir, configDir, homeDir, SHIM_MARKER, type Env } from "./paths.mjs";
 import { downloadTarball, latestPublished, registryOrigin } from "./registry.mjs";
+import { colourOn, line } from "./style.mjs";
 import { unpackTarball } from "./tar.mjs";
 import type { Output } from "./terminal.mjs";
 import { sha256, writeFileAtomic } from "./write-file.mjs";
@@ -68,22 +69,28 @@ export function shimBytes(entry: string): Buffer {
   return Buffer.from(`${SHIM_MARKER}\nawait import(${JSON.stringify(pathToFileURL(entry).href)});\n`, "utf8");
 }
 
+/** GH-1012 item 3: one POSIX shell word, single-quoted, with an embedded quote written as `'\''`. */
+const shQuote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
+
 /** The launcher's bytes: a POSIX shell script, or a Windows batch file, that runs the shim under node. */
 export function launcherBytes(o: { shim: string; nodePath: string; platform: NodeJS.Platform }): Buffer {
   if (o.platform === "win32") {
+    // GH-1012 item 3: batch quoting cannot carry a quote or a percent sign, so a path holding one is refused and
+    // named rather than written into a launcher that would run the wrong command.
+    for (const path of [o.nodePath, o.shim]) {
+      if (path.includes('"') || path.includes("%")) throw new SelfError(C101(path));
+    }
     return Buffer.from(`@echo off\r\n"${o.nodePath}" --disable-warning=ExperimentalWarning "${o.shim}" %*\r\n`, "utf8");
   }
-  return Buffer.from(`#!/bin/sh\nexec "${o.nodePath}" --disable-warning=ExperimentalWarning "${o.shim}" "$@"\n`, "utf8");
+  // GH-1012 item 3: single quotes stop `$`, backticks and a space being read by the shell; `"$@"` stays double-quoted
+  // so each argument is passed through unchanged.
+  return Buffer.from(`#!/bin/sh\nexec ${shQuote(o.nodePath)} --disable-warning=ExperimentalWarning ${shQuote(o.shim)} "$@"\n`, "utf8");
 }
 
 /** The message for a refused write, as `installation.mts` writes it. */
 const refusalText = (refusal: "symlink" | "directory" | "other" | "parent" | "changed", path: string): string =>
   refusal === "changed" ? C82(path) : refusal === "symlink" ? C81(path) : C81_FILE(path);
 
-/**
- * Writes `path` only when its bytes differ, refusing a symlink or a file that is not Precedent's recorded copy.
- * Resolves true when it wrote. The launcher is written exactly as the other owned files are.
- */
 /**
  * Writes `path` only when its bytes differ, refusing a symlink or a file that is not Precedent's recorded copy.
  * GH-1005 D9: when there is no recorded hash and the existing file passes `adopt`, it is taken over instead of
@@ -164,6 +171,12 @@ export async function installSelf(o: { env: Env; platform: NodeJS.Platform; vers
   const dir = cliDir(config, o.version);
   const entry = entryFor(config, o.version);
   const from = o.from ?? runningPackageRoot();
+  // GH-1012 finding 3: derive both owned paths and build the launcher before anything is written, so a Windows path
+  // holding a quote or a percent sign (which `launcherBytes` refuses) leaves no copy, shim, launcher or cli.json.
+  const shim = shimPath(config);
+  const shimNow = shimBytes(entry);
+  const launcher = launcherPath(config, o.platform);
+  const launcherNow = launcherBytes({ shim, nodePath: o.nodePath, platform: o.platform });
   let changed = false;
   if (!(await stat(entry).then(() => true, () => false))) {
     await rm(dir, { recursive: true, force: true });
@@ -172,11 +185,7 @@ export async function installSelf(o: { env: Env; platform: NodeJS.Platform; vers
     await cp(join(from, "package.json"), join(dir, "package.json"));
     changed = true;
   }
-  const shim = shimPath(config);
-  const shimNow = shimBytes(entry);
   if (await writeOwned(shim, shimNow, o.state?.shim === shim ? o.state.shimSha256 : null, adoptShim)) changed = true;
-  const launcher = launcherPath(config, o.platform);
-  const launcherNow = launcherBytes({ shim, nodePath: o.nodePath, platform: o.platform });
   if (await writeOwned(launcher, launcherNow, o.state?.launcher === launcher ? o.state.launcherSha256 : null, (existing) => existing.toString("utf8").includes(shim))) changed = true;
   if (o.platform !== "win32") await chmod(launcher, 0o755).catch(() => undefined);
   const state: CliState = {
@@ -230,7 +239,14 @@ export async function refreshUpdateCheck(o: { env: Env; platform: NodeJS.Platfor
   const published = await latestPublished({ env: o.env, cliVersion: o.cliVersion });
   const latest = published?.version ?? null;
   await mkdir(cache, { recursive: true, mode: 0o700 }).catch(() => undefined);
-  await writeFile(versionCheckPath(cache), `${JSON.stringify({ at: now, latest }, null, 2)}\n`).catch(() => undefined);
+  // GH-1012 item 4 and finding 1: the atomic writer every other file this CLI owns uses, with the existing bytes'
+  // hash as `expectedHash` (as `writeCliState` does). The cache changes each run, so without the hash the writer would
+  // refuse every write after the first and the cache (and `status`) would keep the first day's answer for ever. A
+  // refused write (a symlinked cache path, or a race) is not fatal.
+  const file = versionCheckPath(cache);
+  const bytes = Buffer.from(`${JSON.stringify({ at: now, latest }, null, 2)}\n`, "utf8");
+  const existing = await readFile(file).catch(() => null);
+  await writeFileAtomic(file, bytes, existing ? { expectedHash: sha256(existing) } : {}).catch(() => undefined);
   return latest && isNewer(latest, o.cliVersion) ? latest : null;
 }
 
@@ -247,10 +263,11 @@ const adoptShim = (existing: Buffer): boolean => existing.toString("utf8").split
  * whose name is a version (D10) is removed; a symlink, a file or any other name is left and named on stderr with C-98.
  * With `removeRoot`, `<config>/cli/` goes too when it is left empty; a folder something was skipped in stays.
  */
-export async function removeCliCopies(o: { config: string; keep: string[]; stderr?: Output; removeRoot?: boolean }): Promise<number> {
+export async function removeCliCopies(o: { config: string; keep: string[]; stderr?: Output; removeRoot?: boolean; env?: Env }): Promise<number> {
   const root = cliRoot(o.config);
   const names = await readdir(root).catch(() => null);
   if (names === null) return 0;
+  const errOn = colourOn(o.stderr, o.env ?? {});
   let removed = 0;
   for (const name of names) {
     if (o.keep.includes(name)) continue;
@@ -258,7 +275,7 @@ export async function removeCliCopies(o: { config: string; keep: string[]; stder
     const info = await lstat(path).catch(() => null);
     if (!info) continue;
     if (info.isSymbolicLink() || !info.isDirectory() || !VERSION_NAME.test(name)) {
-      o.stderr?.write(`${C98(path)}\n`);
+      o.stderr?.write(`${line("progress", C98(path), errOn)}\n`);
       continue;
     }
     await rm(path, { recursive: true, force: true });
@@ -306,16 +323,21 @@ export async function upgradeCli(o: { env: Env; platform: NodeJS.Platform; cliVe
     const answer = spawnSync(process.execPath, [staged, "--version"], { encoding: "utf8", timeout: 10_000, env: { ...o.env, PRECEDENT_CONFIG_DIR: config } as unknown as NodeJS.ProcessEnv });
     const reported = (answer.stdout ?? "").trim();
     if (answer.status !== 0 || reported !== version) throw new SelfError(`the new copy reported ${reported || "nothing"}`);
+
+    // GH-1012 finding 3: build the launcher before anything is renamed into place. `launcherBytes` refuses a Windows
+    // path holding a quote or a percent sign, and that refusal must leave the previous shim, launcher, copy and
+    // cli.json exactly as they were, as this function promises.
+    const entry = entryFor(config, version);
+    const shim = shimPath(config);
+    const shimNow = shimBytes(entry);
+    const launcher = launcherPath(config, o.platform);
+    const launcherNow = launcherBytes({ shim, nodePath: o.nodePath, platform: o.platform });
+
     await rm(dir, { recursive: true, force: true });
     await rename(staging, dir);
 
     // D1: the shim moves to the new copy first, so a hook written once keeps working across the version change.
-    const entry = entryFor(config, version);
-    const shim = shimPath(config);
-    const shimNow = shimBytes(entry);
     await writeOwned(shim, shimNow, state?.shim === shim ? state.shimSha256 : null, adoptShim);
-    const launcher = launcherPath(config, o.platform);
-    const launcherNow = launcherBytes({ shim, nodePath: o.nodePath, platform: o.platform });
     await writeOwned(launcher, launcherNow, state?.launcher === launcher ? state.launcherSha256 : null, (existing) => existing.toString("utf8").includes(shim));
     if (o.platform !== "win32") await chmod(launcher, 0o755).catch(() => undefined);
     const next: CliState = {
@@ -324,7 +346,7 @@ export async function upgradeCli(o: { env: Env; platform: NodeJS.Platform; cliVe
     };
     await writeCliState(config, next);
     // D2: the new copy and the one that was current before this upgrade stay; anything else goes.
-    await removeCliCopies({ config, keep: [version, ...(state ? [state.version] : [])], stderr: o.stderr });
+    await removeCliCopies({ config, keep: [version, ...(state ? [state.version] : [])], stderr: o.stderr, env: o.env });
     return { ok: true, version, shim, changed: true };
   } catch (error) {
     await rm(staging, { recursive: true, force: true }).catch(() => undefined);
@@ -401,20 +423,33 @@ export async function removeSelf(o: { env: Env; platform: NodeJS.Platform; stder
   const state = await readCliState(config);
   const shim = shimPath(config);
   const launcher = launcherPath(config, o.platform);
-  if (state && dirname(state.dir) !== cliRoot(config)) o.stderr?.write(`${C98(state.dir)}\n`);
-  const copies = await removeCliCopies({ config, keep: [], stderr: o.stderr, removeRoot: true });
-  if (state) {
-    await removeOwnedFile(state.shim, state.shimSha256);
-    await removeOwnedFile(state.launcher, state.launcherSha256);
-    if (state.path) await removePathLine(state.path.file, state.path.line).catch(() => undefined);
-  } else {
-    // GH-1005 D9: without a readable record, still remove our own shim and launcher, recognised by their content.
-    let owned = false;
-    if (await isShimFile(shim)) { await rm(shim, { force: true }); owned = true; }
-    if (await isOurLauncher(launcher, shim)) { await rm(launcher, { force: true }); owned = true; }
-    await rm(cliStatePath(config), { force: true });
-    return owned || copies > 0;
+  const errOn = colourOn(o.stderr, o.env);
+  if (state && dirname(state.dir) !== cliRoot(config)) o.stderr?.write(`${line("progress", C98(state.dir), errOn)}\n`);
+  const copies = await removeCliCopies({ config, keep: [], stderr: o.stderr, removeRoot: true, env: o.env });
+  // GH-1012 item 2: only the two paths this CLI derives are ever removed. The record's own paths are trusted only when
+  // they are exactly those; any other path is refused and named, so a tampered `cli.json` can never aim the deletion at
+  // a file of its choosing. When the record names another path, our own shim and launcher are still recognised by their
+  // content (GH-1005 D9).
+  const recordedShim = state && state.shim === shim ? state.shimSha256 : null;
+  const recordedLauncher = state && state.launcher === launcher ? state.launcherSha256 : null;
+  if (state && state.shim !== shim) o.stderr?.write(`${line("progress", C100(state.shim), errOn)}\n`);
+  if (state && state.launcher !== launcher) o.stderr?.write(`${line("progress", C100(state.launcher), errOn)}\n`);
+  let owned = false;
+  if (recordedShim !== null) {
+    await removeOwnedFile(shim, recordedShim);
+    owned = true;
+  } else if (await isShimFile(shim)) {
+    await rm(shim, { force: true });
+    owned = true;
   }
+  if (recordedLauncher !== null) {
+    await removeOwnedFile(launcher, recordedLauncher);
+    owned = true;
+  } else if (await isOurLauncher(launcher, shim)) {
+    await rm(launcher, { force: true });
+    owned = true;
+  }
+  if (state?.path) await removePathLine(state.path.file, state.path.line).catch(() => undefined);
   await rm(cliStatePath(config), { force: true });
-  return true;
+  return state !== null || owned || copies > 0;
 }

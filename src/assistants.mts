@@ -149,9 +149,13 @@ export function mcpGet(assistant: Assistant, name: string = SERVER_NAME): string
   return null;
 }
 
-/** The argv `mcpRemove` runs, or null for OpenCode, which has no such command. */
-export function mcpRemove(assistant: Assistant, name: string, scope: Scope): string[] | null {
-  if (assistant === "claude-code") return [BINARY[assistant], "mcp", "remove", name, "--scope", scope];
+/**
+ * The argv `mcpRemove` runs, or null for OpenCode, which has no such command. `scope` is null when the live entry's
+ * `Scope:` line was missing, so no `--scope` is passed and the client removes the entry wherever it finds it
+ * (GH-1015 item 5).
+ */
+export function mcpRemove(assistant: Assistant, name: string, scope: Scope | null): string[] | null {
+  if (assistant === "claude-code") return scope === null ? [BINARY[assistant], "mcp", "remove", name] : [BINARY[assistant], "mcp", "remove", name, "--scope", scope];
   if (assistant === "codex") return [BINARY[assistant], "mcp", "remove", name];
   return null;
 }

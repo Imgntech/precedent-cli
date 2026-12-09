@@ -21,18 +21,23 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    # GH-1033: a publish waits for a required reviewer of this environment, and npm's trusted publisher
+    # is bound to it, so a workflow pushed without the environment cannot publish even with a deploy key.
+    environment: npm-release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-      # The CLI has no runtime dependencies, so typescript and @types/node are installed for the build only. Their
-      # versions are pinned exactly, and a test fails when either differs from what pnpm-lock.yaml resolves.
+      # The CLI has no runtime dependencies: typescript, @types/node, esbuild and every package the vendor bundle
+      # includes are installed for the build only. Every version is pinned exactly, and a test fails when one differs
+      # from what pnpm-lock.yaml resolves or when a bundled package is missing from this line.
       - name: Build
         run: |
-          npm install --no-save --ignore-scripts typescript@5.9.3 @types/node@24.13.3
+          npm install --no-save --ignore-scripts typescript@5.9.3 @types/node@24.13.3 esbuild@0.28.2 @clack/prompts@1.9.0 @clack/core@1.6.0 sisteransi@2.0.1 fast-wrap-ansi@0.2.4 fast-string-width@3.0.2 fast-string-truncated-width@3.0.3
           npx tsc -p tsconfig.json
+          node scripts/bundle-vendor.mjs
       - name: Refuse a version that is not the input
         env:
           WANT: ${{ inputs.version }}

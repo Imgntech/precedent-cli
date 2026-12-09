@@ -1,9 +1,11 @@
 // From a working folder to the repository's Areas (A7, with GH-854 settled details 14, 31 and 38): find .precedent.json
 // walking up, validate it, find the profile it names, open that profile's local copy and work out the Areas. The state
 // of the working folder is worked out here once, and hooks, status, search, show and sync all use it.
+import { execFile } from "node:child_process";
 import { constants } from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
+import { lstat, open, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { promisify } from "node:util";
 import { profileKey, type Profile } from "./credentials.mjs";
 import { compileGlob, type GlobMatcher } from "./glob.mjs";
 import { PROJECT_FILE_MAX_BYTES } from "./limits.mjs";
@@ -113,6 +115,28 @@ export async function findProjectFile(cwd: string): Promise<Found> {
     const parent = dirname(dir);
     if (parent === dir) return { kind: "none" };
     dir = parent;
+  }
+}
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * GH-1015 item 2: the repository root a project-scope install goes to. The folder holding the `.precedent.json` that
+ * `findProjectFile` finds, when there is one; otherwise `git rev-parse --show-toplevel` run in `cwd` (`execFile`, no
+ * shell, a 2-second timeout, `git` from PATH); otherwise null, which also covers git missing or failing. The git output
+ * is used only as a folder path, checked to exist and be a directory before it is returned.
+ */
+export async function projectRoot(cwd: string): Promise<string | null> {
+  const found = await findProjectFile(cwd);
+  if (found.kind === "file") return found.root;
+  try {
+    const { stdout } = await execFileAsync("git", ["rev-parse", "--show-toplevel"], { cwd, timeout: 2_000, windowsHide: true });
+    const root = stdout.trim();
+    if (!root) return null;
+    if (!(await stat(root).then((info) => info.isDirectory(), () => false))) return null;
+    return await realPath(root);
+  } catch {
+    return null;
   }
 }
 

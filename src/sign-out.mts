@@ -5,6 +5,7 @@ import { insideGitRepository, readCredentials, sameOrigin, updateCredentials } f
 import { revokeToken } from "./http.mjs";
 import { commandLog, errorCode } from "./log.mjs";
 import { cacheDir, configDir, credentialsPath, homeDir, profileDir, type Env } from "./paths.mjs";
+import { colourOn, line } from "./style.mjs";
 import type { Output } from "./terminal.mjs";
 
 export type SignOutOptions = {
@@ -25,8 +26,10 @@ export async function signOut(o: SignOutOptions): Promise<number> {
   const platform = o.platform ?? process.platform;
   const cache = cacheDir(o.env, platform);
   const config = configDir(o.env, platform);
-  const log = commandLog(cache, "sign-out", o.cliVersion, now);
-  const err = (text: string) => o.stderr.write(`${text}\n`);
+  const log = commandLog(cache, "sign-out", o.cliVersion, now, o.env);
+  const errOn = colourOn(o.stderr, o.env);
+  const outOn = colourOn(o.stdout, o.env);
+  const err = (text: string) => o.stderr.write(`${line("error", text, errOn)}\n`);
   try {
     const read = await readCredentials(config, platform);
     if (read.state === "insecure") {
@@ -75,7 +78,7 @@ export async function signOut(o: SignOutOptions): Promise<number> {
       return 1;
     }
     await rm(profileDir(cache, profile.deployment, profile.workspaceId), { recursive: true, force: true });
-    o.stdout.write(`${C11(profile.workspaceName)}\n${revoked ? C11_LISTED : C11A}\n`);
+    o.stdout.write(`${line("outcome", C11(profile.workspaceName), outOn)}\n${line("progress", revoked ? C11_LISTED : C11A, outOn)}\n`);
     await log.line("signed_out", revoked ? undefined : "revoke_failed");
     return 0;
   } catch (error) {

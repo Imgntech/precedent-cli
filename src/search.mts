@@ -309,14 +309,19 @@ export type SearchOptions = {
 export async function search(o: SearchOptions): Promise<number> {
   const now = o.now ?? (() => new Date());
   const platform = o.platform ?? process.platform;
-  const out = (text: string) => o.stdout.write(`${text}\n`);
-  const err = (text: string) => o.stderr.write(`${text}\n`);
+  // GH-1014: colour is per stream, and under --json nothing is styled. The module is loaded only when search prints
+  // its own lines, so `hooks run`'s import graph never reaches style.mts.
+  const { colourOn, line } = await import("./style.mjs");
+  const outOn = colourOn(o.stdout, o.env);
+  const errOn = colourOn(o.stderr, o.env);
+  const out = (text: string) => o.stdout.write(`${o.json ? text : line("progress", text, outOn)}\n`);
+  const err = (text: string) => o.stderr.write(`${line("error", text, errOn)}\n`);
   const query = o.words.join(" ").trim();
   if (!query) {
     err(C30_NO_WORDS);
     return 2;
   }
-  const log = commandLog(cacheDir(o.env, platform), "search", o.cliVersion, now);
+  const log = commandLog(cacheDir(o.env, platform), "search", o.cliVersion, now, o.env);
   let chosen: Chosen;
   try {
     chosen = await chooseCopy("search", o.all, o.cwd, o.env, platform);
@@ -394,14 +399,17 @@ function showText(copy: LocalCopy, d: CopyDecision): string[] {
 export async function show(o: ShowOptions): Promise<number> {
   const now = o.now ?? (() => new Date());
   const platform = o.platform ?? process.platform;
-  const out = (text: string) => o.stdout.write(`${text}\n`);
-  const err = (text: string) => o.stderr.write(`${text}\n`);
+  const { colourOn, line } = await import("./style.mjs");
+  const outOn = colourOn(o.stdout, o.env);
+  const errOn = colourOn(o.stderr, o.env);
+  const out = (text: string) => o.stdout.write(`${o.json ? text : line("progress", text, outOn)}\n`);
+  const err = (text: string) => o.stderr.write(`${line("error", text, errOn)}\n`);
   if (o.words.length !== 1 || !o.words[0].trim()) {
     err(HELP_SHOW);
     return 2;
   }
   const ref = o.words[0].trim().toUpperCase();
-  const log = commandLog(cacheDir(o.env, platform), "show", o.cliVersion, now);
+  const log = commandLog(cacheDir(o.env, platform), "show", o.cliVersion, now, o.env);
   let chosen: Chosen;
   try {
     chosen = await chooseCopy("show", true, o.cwd, o.env, platform);

@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { HOOK_DEADLINE_MS } from "./limits.mjs";
 import { SHIM_MARKER, type Env } from "./paths.mjs";
+import { colourOn, line } from "./style.mjs";
 import type { Output } from "./terminal.mjs";
 
 /**
@@ -101,7 +102,8 @@ function parseOptions(args: string[], spec: Record<string, OptionType>, takesWor
 
 export async function main(argv: string[], io: MainIo): Promise<number> {
   const copy = await import("./copy.mjs");
-  const print = (stream: Output, text: string) => stream.write(`${text}\n`);
+  // GH-1014: help and usage are human output; an error line is red, and every line's command runs are cyan.
+  const print = (stream: Output, text: string) => stream.write(`${line(stream === io.stderr ? "error" : "progress", text, colourOn(stream, io.env))}\n`);
   const nodeVersion = io.nodeVersion ?? process.versions.node;
   // `hooks run` (GH-854) is the one command that skips the check: it must always exit 0.
   if (!(argv[0] === "hooks" && argv[1] === "run") && !nodeSupported(nodeVersion)) {
@@ -239,7 +241,7 @@ export async function runCli(argv: string[], io: MainIo): Promise<number> {
   } catch (err) {
     const { commandLog, errorCode } = await import("./log.mjs");
     const { cacheDir } = await import("./paths.mjs");
-    await commandLog(cacheDir(io.env), "precedent", CLI_VERSION, () => new Date()).error(io.stderr, errorCode(err));
+    await commandLog(cacheDir(io.env), "precedent", CLI_VERSION, () => new Date(), io.env).error(io.stderr, errorCode(err));
     return 1;
   }
 }

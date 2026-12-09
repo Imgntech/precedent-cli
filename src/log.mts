@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { C62 } from "./copy.mjs";
 import { CredentialsError } from "./credentials.mjs";
 import { LOG_MAX_BYTES } from "./limits.mjs";
-import { logPath } from "./paths.mjs";
+import { logPath, type Env } from "./paths.mjs";
 import type { Output } from "./terminal.mjs";
 
 export type LogLine = {
@@ -108,7 +108,7 @@ export async function readLog(cache: string): Promise<Record<string, unknown>[]>
  * The log of one command run: every line carries the command, the time since the run started and the CLI version, and,
  * once the profile key is known, its tag (settled detail 18).
  */
-export function commandLog(cache: string, cmd: string, cliVersion: string, now: () => Date) {
+export function commandLog(cache: string, cmd: string, cliVersion: string, now: () => Date, env: Env = {}) {
   const started = performance.now();
   let profile: string | undefined;
   const line = (outcome: string, code?: string, items?: number, extra: Pick<LogLine, "assistant"> & SyncFields = {}) =>
@@ -119,9 +119,11 @@ export function commandLog(cache: string, cmd: string, cliVersion: string, now: 
       profile = profileTag(key);
     },
     line,
-    /** An unexpected failure: C-62 to stderr, naming the log, and an `error` line with a short code. */
+    /** An unexpected failure: C-62 to stderr, red on a terminal, and an `error` line with a short code. */
     async error(stderr: Output, code: string) {
-      stderr.write(`${C62(logPath(cache))}\n`);
+      // Loaded only when a failure prints, so `hooks run`'s import graph never reaches style.mts.
+      const style = await import("./style.mjs");
+      stderr.write(`${style.line("error", C62(logPath(cache)), style.colourOn(stderr, env))}\n`);
       await line("error", code);
     },
   };

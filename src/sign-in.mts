@@ -16,6 +16,7 @@ import { request, revokeToken } from "./http.mjs";
 import { HTTP_TIMEOUT_MS, REASON_MAX_CHARS, SIGN_IN_TIMEOUT_MS } from "./limits.mjs";
 import { commandLog, errorCode, type CommandLog } from "./log.mjs";
 import { cacheDir, configDir, credentialsPath, deploymentHost, homeDir, profileDir, type Env } from "./paths.mjs";
+import { colourOn, line } from "./style.mjs";
 import { syncProfile, type SyncOptions, type SyncResult } from "./sync.mjs";
 import type { Output } from "./terminal.mjs";
 
@@ -157,7 +158,7 @@ const base64url = (b: Buffer) => b.toString("base64url");
 export async function signIn(o: SignInOptions): Promise<number> {
   const now = o.now ?? (() => new Date());
   const platform = o.platform ?? process.platform;
-  const log = commandLog(cacheDir(o.env, platform), "sign-in", o.cliVersion, now);
+  const log = commandLog(cacheDir(o.env, platform), "sign-in", o.cliVersion, now, o.env);
   try {
     return await run(o, log, now, platform);
   } catch (err) {
@@ -167,7 +168,9 @@ export async function signIn(o: SignInOptions): Promise<number> {
 }
 
 async function run(o: SignInOptions, log: CommandLog, now: () => Date, platform: NodeJS.Platform): Promise<number> {
-  const err = (text: string) => o.stderr.write(`${text}\n`);
+  const errOn = colourOn(o.stderr, o.env);
+  const outOn = colourOn(o.stdout, o.env);
+  const err = (text: string) => o.stderr.write(`${line("error", text, errOn)}\n`);
   const failed = async (text: string, code: string) => {
     err(text);
     await log.line("failed", code);
@@ -365,11 +368,11 @@ async function run(o: SignInOptions, log: CommandLog, now: () => Date, platform:
       }
       if (synced?.outcome === "synced" && synced.items !== undefined && synced.syncedAt !== undefined) {
         const folder = resolve(profileDir(cacheDir(o.env, platform), origin, workspace.id));
-        o.stdout.write(`${C6(workspace.name, synced.items, dateInWords(synced.syncedAt), folder)}\n`);
+        o.stdout.write(`${line("outcome", C6(workspace.name, synced.items, dateInWords(synced.syncedAt), folder), outOn)}\n`);
         await log.line("signed_in");
         return 0;
       }
-      o.stdout.write(`${C6_NO_COPY(workspace.name)}\n`);
+      o.stdout.write(`${line("outcome", C6_NO_COPY(workspace.name), outOn)}\n`);
       await log.line("signed_in", "no_copy");
       return 0;
     } catch (error) {

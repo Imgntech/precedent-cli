@@ -62,7 +62,9 @@ export function checkIntegrity(bytes: Buffer, integrity: string): void {
  */
 export async function downloadTarball(o: { url: string; registry: string; integrity: string | null; cliVersion: string; timeoutMs?: number; maxBytes?: number }): Promise<Buffer> {
   if (!o.integrity || !o.integrity.startsWith("sha512-")) throw new Error("the registry did not report a sha512 integrity for the CLI");
-  if (new URL(o.url).origin !== o.registry) throw new Error("the tarball is not on the registry's own address");
+  // GH-1012 item 1: compare origins, not strings, so a registry under a path prefix (`https://host/npm`) still accepts
+  // its own tarballs. A tarball on any other origin is refused before it is fetched (SF2).
+  if (new URL(o.url).origin !== new URL(o.registry).origin) throw new Error("the tarball is not on the registry's own address");
   const res = await fetch(o.url, {
     headers: { "User-Agent": userAgent(o.cliVersion) },
     redirect: "error",

@@ -660,14 +660,6 @@ export function C83(deployment: Value): string {
   return `${clean(deployment)} did not send a skill bundle Precedent can use. Nothing was changed.`;
 }
 
-/** C-84: a connection named precedent already exists at another address (pinned, GH-1002). */
-export function C84(endpoint: Value): string {
-  return `Another Precedent connection already exists at ${clean(endpoint)}. Remove it with your client, then run this again.`;
-}
-
-/** C-84 with no readable address (pinned, GH-1002). */
-export const C84_UNKNOWN = "Another Precedent connection already exists with an unknown address. Remove it with your client, then run this again.";
-
 /** C-85: what upgrade leaves behind, on stdout. */
 export function C85(cliVersion: Value, bundleVersion: Value): string {
   return `Precedent CLI ${clean(cliVersion)} is using skill bundle ${clean(bundleVersion)}.`;
@@ -749,6 +741,69 @@ export function C98(path: Value): string {
 export function C99(reason: Value): string {
   return `Precedent could not check for a newer CLI: ${clean(reason)}. The skill, connection and hooks were still refreshed.`;
 }
+
+/** C-100 (GH-1012): the CLI record named a path this CLI does not write, so it was left in place, never removed. */
+export function C100(path: Value): string {
+  return `Precedent left ${clean(path)} in place: it is not a path Precedent writes. Remove it yourself if you want it gone.`;
+}
+
+/** C-101 (GH-1012): a Windows path holding a quote or a percent sign cannot go into a launcher. */
+export function C101(path: Value): string {
+  return `Precedent cannot write a launcher that names ${clean(path)}: a Windows path must not hold a quote or a percent sign. Move the CLI or Node elsewhere, then run this again.`;
+}
+
+// ---- Interactive setup (GH-1015) ---------------------------------------------------------------
+
+/** C-102: the scope question, first in the interactive flow. The two options and their hints. */
+export const C102 = "Where should Precedent be installed?";
+export const C102_USER = "For you, in every repository";
+export const C102_USER_HINT = "your assistants' own settings";
+export const C102_PROJECT = "In this repository only";
+export const C102_PROJECT_NONE = "not in a git repository";
+
+/** C-103: the assistant checklist, second, and the hint each unavailable option carries. */
+export const C103 = "Which assistants should Precedent set up?";
+export const C103_NOT_FOUND = "not found on this computer";
+export function C103_NO_BINARY(binary: Value): string {
+  return `the ${clean(binary)} command is not on your PATH`;
+}
+export const C103_CODEX_PROJECT = "its connection still goes with your account";
+
+/** C-104: the plan, one line per assistant, then where they go and whether hooks are offered. */
+export const C104_TITLE = "The plan";
+export function C104_LINE(name: Value): string {
+  return `${clean(name)}: the skill and the connection`;
+}
+export function C104_LINE_CODEX_PROJECT(name: Value): string {
+  return `${clean(name)}: the skill in this repository, and the connection with your account`;
+}
+export function C104_REPLACING(endpoint: Value): string {
+  return `, replacing the connection at ${clean(endpoint)}`;
+}
+export const C104_REPLACING_UNKNOWN = ", replacing the connection at an unknown address";
+export const C104_ACCOUNT = "They go with your account.";
+export function C104_REPOSITORY(root: Value): string {
+  return `They go in ${clean(root)}.`;
+}
+export const C104_HOOKS = "Hooks are offered afterwards.";
+
+/** C-105: the one confirmation, and the replacement line the non-interactive run prints as progress. */
+export const C105_QUESTION = "Install now?";
+export function C105_REPLACING(endpoint: Value): string {
+  return `Replacing the connection at ${clean(endpoint)}.`;
+}
+export const C105_REPLACING_UNKNOWN = "Replacing the connection at an unknown address.";
+
+/** C-106: the intro, the sync spinner's label and the closing line. */
+export const C106_INTRO = "Precedent setup";
+export function C106_INSTALLING(host: Value): string {
+  return `Installing from ${clean(host)}.`;
+}
+export const C106_SYNCING = "Syncing your local copy";
+export const C106_OUTRO = "Precedent is set up. Run precedent status to check it.";
+
+/** C-107: `--scope project` outside a git repository, after the project-root rule of GH-1015 item 2. */
+export const C107 = "The repository scope needs a git repository. Run this inside one, or use --scope user.";
 
 // ---- Usage -------------------------------------------------------------------------------------
 
@@ -855,16 +910,18 @@ until you sign in again. Run precedent hooks off to remove them too.
 
 export const HELP_SETUP = `Usage: precedent setup [--assistant <id>] [--scope <scope>] [--deployment <url>] [--no-hooks] [--yes] [--json]
 
-Installs the decision-librarian skill and the Precedent connection for each assistant it finds, using
-the deployment this folder's .precedent.json names when there is one, otherwise --deployment or
-https://precedent.biz. It then signs in and syncs when there is a .precedent.json, and offers hooks.
-With no .precedent.json it installs only, and writes nothing into this folder.
+Installs the decision-librarian skill and the Precedent connection for the assistants you choose. In a
+terminal it asks where to install and which assistants first, using the deployment this folder's
+.precedent.json names when there is one, otherwise --deployment or https://precedent.biz. It then
+signs in and syncs when there is a .precedent.json, and offers hooks. With no .precedent.json it
+installs only, and writes nothing into this folder. A connection named precedent at another address is
+replaced: the old one is removed after you confirm, then Precedent's is added.
 
-  --assistant <id>     claude-code, codex or opencode; repeat it for several
-  --scope <scope>      user (the default), or one repository
+  --assistant <id>     claude-code, codex or opencode; repeat it for several, and skip that question
+  --scope <scope>      user (the default), or one repository; skips the question
   --deployment <url>   the deployment to install from, when there is no .precedent.json
   --no-hooks           do not offer hooks
-  --yes                accept the plan without asking, and never install hooks
+  --yes                accept the plan without asking, ask no questions and never install hooks
   --json               print the result as JSON
 
 For OpenCode the connection is a plugin Precedent writes into its own folder. With --no-hooks or

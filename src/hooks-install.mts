@@ -17,7 +17,8 @@ import { cacheDir, configDir, homeDir, logPath, type Env } from "./paths.mjs";
 import { hookPlugin, pluginKind, pluginPaths } from "./plugin.mjs";
 import { findProjectFile, realPath } from "./repository.mjs";
 import { shimPath } from "./self.mjs";
-import { isTty, questionReader, type Output, type QuestionReader } from "./terminal.mjs";
+import { colourOn, line as styleLine, type LineKind } from "./style.mjs";
+import { ask, isTty, type Output } from "./terminal.mjs";
 import { sha256, writeFileAtomic } from "./write-file.mjs";
 
 // GH-1002: the assistant differences moved to `assistants.mts`; these four are re-exported so `setup.mts` and
@@ -585,11 +586,6 @@ export type HooksOnOptions = {
    * recorded path here. Defaults to `settingsPath(assistant, env)`.
    */
   file?: string;
-  /**
-   * GH-1002: a reader already open on the same stdin, so `setup`'s plan question and the hook questions share one
-   * buffer (a pre-typed answer for a later question is kept for it). Without it, one is made and closed here.
-   */
-  reader?: QuestionReader;
   now?: () => Date;
   platform?: NodeJS.Platform;
   /** Called just before each rename, for the test of the re-read (settled detail 41). */
@@ -650,9 +646,11 @@ export async function hooksOn(o: HooksOnOptions): Promise<number> {
 export async function runHooksOn(o: HooksOnOptions): Promise<HooksOnResult> {
   const platform = o.platform ?? process.platform;
   const cache = cacheDir(o.env, platform);
-  const log = commandLog(cache, "hooks on", o.cliVersion, o.now ?? (() => new Date()));
-  const out = (text: string) => o.stdout.write(`${text}\n`);
-  const err = (text: string) => o.stderr.write(`${text}\n`);
+  const log = commandLog(cache, "hooks on", o.cliVersion, o.now ?? (() => new Date()), o.env);
+  const outOn = colourOn(o.stdout, o.env);
+  const errOn = colourOn(o.stderr, o.env);
+  const out = (text: string, kind: LineKind = "progress") => o.stdout.write(`${styleLine(kind, text, outOn)}\n`);
+  const err = (text: string) => o.stderr.write(`${styleLine("error", text, errOn)}\n`);
 
   if (o.assistant !== undefined && !isAssistant(o.assistant)) {
     err(C63E(o.assistant));
@@ -674,8 +672,6 @@ export async function runHooksOn(o: HooksOnOptions): Promise<HooksOnResult> {
   for (const file of reminderFiles(await olderReminders(o.env, o.cwd))) out(C26(file));
 
   const terminal = isTty(o.stdin) && isTty(o.stdout);
-  let reader: QuestionReader | null = o.reader ?? null;
-  const ownsReader = o.reader === undefined;
   let introduced = false;
   let toldNoTerminal = false;
   let exit = 0;
@@ -684,97 +680,91 @@ export async function runHooksOn(o: HooksOnOptions): Promise<HooksOnResult> {
     if (exit === 0) exit = code;
     if (file) fileFailed = true;
   };
-  try {
-    for (const assistant of chosen) {
-      const name = ASSISTANT_NAME[assistant];
-      const line: Line = (outcome, code) => log.line(outcome, code, undefined, { assistant });
-      const report: Report = { out, err, line, logFile: logPath(cache) };
-      if (assistant === "opencode") {
-        // GH-1003 settled 5: without a record there is nowhere to place the hook. An explicit --assistant refuses;
-        // a bare run reports it and goes on with the other assistants.
-        const found = await opencodeRecord(o.env, platform);
-        if (!found) {
-          if (o.assistant !== undefined) { err(C63I); await line("refused", "no_record"); fail(1); }
-          else { out(C63I); await line("skipped", "no_record"); }
-          continue;
-        }
-        const path = opencodeHookPath(o.env, found.entry);
-        const bytes = Buffer.from(hookPlugin({ nodePath: o.nodePath, cliPath: o.cliPath }), "utf8");
-        const recordedHash = found.entry.plugins?.hook?.sha256 ?? null;
-        const hookFile = await opencodeHookFile(path, bytes);
-        // File first, then the record; a record write failure removes the file it just wrote (settled 6).
-        const save = async (hash: string): Promise<boolean> => {
-          found.entry.hooks.installed = true;
-          found.entry.plugins = { ...found.entry.plugins!, hook: { path, sha256: hash } };
-          try {
-            await writeInstallation(found.config, found.record);
-            return true;
-          } catch {
-            err(C62(logPath(cache)));
-            await line("error", "record");
-            return false;
-          }
-        };
-        if (hookFile.state === "current") {
-          const already = found.entry.hooks.installed && found.entry.plugins?.hook?.path === path && found.entry.plugins.hook.sha256 === hookFile.hash;
-          if (!already && !(await save(hookFile.hash))) { fail(1, true); continue; }
-          out(C25_ON(name, path));
-          await line("unchanged");
-          continue;
-        }
-        if (hookFile.state === "refused") { err(hookFile.message); await line("invalid_file"); fail(1, true); continue; }
-        if (!terminal) {
-          if (!toldNoTerminal) err(C37);
-          toldNoTerminal = true;
-          await line("refused", "no_tty");
-          fail(8);
-          continue;
-        }
-        if (!introduced) o.stdout.write(`${C35A("opencode")}\n\n`);
-        introduced = true;
-        reader ??= questionReader(o.stdin);
-        if (!(await reader.ask(C35(name, path), o.stdout))) { err(C38); await line("declined"); fail(8); continue; }
-        const written = await writeOpencodeHook(path, bytes, hookFile, recordedHash);
-        if (!written.ok) { err(written.message); await line("invalid_file"); fail(1, true); continue; }
-        if (!(await save(sha256(bytes)))) { await rm(path, { force: true }).catch(() => undefined); fail(1, true); continue; }
-        out(C66(name, path));
-        await line("written");
+  for (const assistant of chosen) {
+    const name = ASSISTANT_NAME[assistant];
+    const line: Line = (outcome, code) => log.line(outcome, code, undefined, { assistant });
+    const report: Report = { out: (text) => out(text, "outcome"), err, line, logFile: logPath(cache) };
+    if (assistant === "opencode") {
+      // GH-1003 settled 5: without a record there is nowhere to place the hook. An explicit --assistant refuses;
+      // a bare run reports it and goes on with the other assistants.
+      const found = await opencodeRecord(o.env, platform);
+      if (!found) {
+        if (o.assistant !== undefined) { err(C63I); await line("refused", "no_record"); fail(1); }
+        else { out(C63I); await line("skipped", "no_record"); }
         continue;
       }
-      const given = o.file ?? settingsPath(assistant, o.env);
-      const written = { written: assistant === "codex" ? [C66(name, given), C36] : [C66(name, given)], nothing: C25_ON(name, given) };
-      try {
-        const read = await readSettings(given);
-        if (!read || upToDate(assistant, read.value, o.nodePath, o.cliPath)) {
-          if (await reportWrite(read ? "nothing" : "unusable", given, written, report)) fail(1, true);
-          continue;
+      const path = opencodeHookPath(o.env, found.entry);
+      const bytes = Buffer.from(hookPlugin({ nodePath: o.nodePath, cliPath: o.cliPath }), "utf8");
+      const recordedHash = found.entry.plugins?.hook?.sha256 ?? null;
+      const hookFile = await opencodeHookFile(path, bytes);
+      // File first, then the record; a record write failure removes the file it just wrote (settled 6).
+      const save = async (hash: string): Promise<boolean> => {
+        found.entry.hooks.installed = true;
+        found.entry.plugins = { ...found.entry.plugins!, hook: { path, sha256: hash } };
+        try {
+          await writeInstallation(found.config, found.record);
+          return true;
+        } catch {
+          err(C62(logPath(cache)));
+          await line("error", "record");
+          return false;
         }
-        if (!terminal) {
-          if (!toldNoTerminal) err(C37);
-          toldNoTerminal = true;
-          await line("refused", "no_tty");
-          fail(8);
-          continue;
-        }
-        if (!introduced) o.stdout.write(`${C35A(assistant)}\n\n`);
-        introduced = true;
-        reader ??= questionReader(o.stdin);
-        if (!(await reader.ask(C35(name, given), o.stdout))) {
-          err(C38);
-          await line("declined");
-          fail(8);
-          continue;
-        }
-        const change = (v: Json) => (upToDate(assistant, v, o.nodePath, o.cliPath) ? null : withPrecedent(assistant, withoutPrecedent(assistant, v).value, o.nodePath, o.cliPath));
-        const result = await attempt(() => commit(given, read, change, { backup: true, beforeRename: o.beforeRename }));
-        if (await reportWrite(result, given, written, report)) fail(1, true);
-      } catch (e) {
-        await reportWrite(e instanceof Error ? e : new Error(String(e)), given, written, report);
-        fail(1, true);
+      };
+      if (hookFile.state === "current") {
+        const already = found.entry.hooks.installed && found.entry.plugins?.hook?.path === path && found.entry.plugins.hook.sha256 === hookFile.hash;
+        if (!already && !(await save(hookFile.hash))) { fail(1, true); continue; }
+        out(C25_ON(name, path), "outcome");
+        await line("unchanged");
+        continue;
       }
+      if (hookFile.state === "refused") { err(hookFile.message); await line("invalid_file"); fail(1, true); continue; }
+      if (!terminal) {
+        if (!toldNoTerminal) err(C37);
+        toldNoTerminal = true;
+        await line("refused", "no_tty");
+        fail(8);
+        continue;
+      }
+      if (!introduced) o.stdout.write(`${styleLine("progress", C35A("opencode"), outOn)}\n\n`);
+      introduced = true;
+      if (!(await ask(C35(name, path), { stdin: o.stdin, output: o.stdout }))) { err(C38); await line("declined"); fail(8); continue; }
+      const written = await writeOpencodeHook(path, bytes, hookFile, recordedHash);
+      if (!written.ok) { err(written.message); await line("invalid_file"); fail(1, true); continue; }
+      if (!(await save(sha256(bytes)))) { await rm(path, { force: true }).catch(() => undefined); fail(1, true); continue; }
+      out(C66(name, path), "outcome");
+      await line("written");
+      continue;
     }
-  } finally {
-    if (ownsReader) reader?.close();
+    const given = o.file ?? settingsPath(assistant, o.env);
+    const written = { written: assistant === "codex" ? [C66(name, given), C36] : [C66(name, given)], nothing: C25_ON(name, given) };
+    try {
+      const read = await readSettings(given);
+      if (!read || upToDate(assistant, read.value, o.nodePath, o.cliPath)) {
+        if (await reportWrite(read ? "nothing" : "unusable", given, written, report)) fail(1, true);
+        continue;
+      }
+      if (!terminal) {
+        if (!toldNoTerminal) err(C37);
+        toldNoTerminal = true;
+        await line("refused", "no_tty");
+        fail(8);
+        continue;
+      }
+      if (!introduced) o.stdout.write(`${styleLine("progress", C35A(assistant), outOn)}\n\n`);
+      introduced = true;
+      if (!(await ask(C35(name, given), { stdin: o.stdin, output: o.stdout }))) {
+        err(C38);
+        await line("declined");
+        fail(8);
+        continue;
+      }
+      const change = (v: Json) => (upToDate(assistant, v, o.nodePath, o.cliPath) ? null : withPrecedent(assistant, withoutPrecedent(assistant, v).value, o.nodePath, o.cliPath));
+      const result = await attempt(() => commit(given, read, change, { backup: true, beforeRename: o.beforeRename }));
+      if (await reportWrite(result, given, written, report)) fail(1, true);
+    } catch (e) {
+      await reportWrite(e instanceof Error ? e : new Error(String(e)), given, written, report);
+      fail(1, true);
+    }
   }
   return { exit, fileFailed };
 }
@@ -783,9 +773,11 @@ export async function runHooksOn(o: HooksOnOptions): Promise<HooksOnResult> {
 export async function hooksOff(o: HooksOffOptions): Promise<number> {
   const platform = o.platform ?? process.platform;
   const cache = cacheDir(o.env, platform);
-  const log = commandLog(cache, "hooks off", o.cliVersion, o.now ?? (() => new Date()));
-  const out = (text: string) => o.stdout.write(`${text}\n`);
-  const err = (text: string) => o.stderr.write(`${text}\n`);
+  const log = commandLog(cache, "hooks off", o.cliVersion, o.now ?? (() => new Date()), o.env);
+  const outOn = colourOn(o.stdout, o.env);
+  const errOn = colourOn(o.stderr, o.env);
+  const out = (text: string, kind: LineKind = "progress") => o.stdout.write(`${styleLine(kind, text, outOn)}\n`);
+  const err = (text: string) => o.stderr.write(`${styleLine("error", text, errOn)}\n`);
 
   if (o.assistant !== undefined && !isAssistant(o.assistant)) {
     err(C63E(o.assistant));
@@ -811,7 +803,7 @@ export async function hooksOff(o: HooksOffOptions): Promise<number> {
       }
       const path = opencodeHookPath(o.env, found.entry);
       const info = await lstat(path).catch(() => null);
-      if (!info) { out(C40_NONE(path)); await line("unchanged"); continue; }
+      if (!info) { out(C40_NONE(path), "outcome"); await line("unchanged"); continue; }
       if (info.isSymbolicLink()) { err(C81(path)); await line("invalid_file"); exit ||= 1; continue; }
       if (info.isDirectory() || !info.isFile()) { err(C81_FILE(path)); await line("invalid_file"); exit ||= 1; continue; }
       const text = await readFile(path, "utf8");
@@ -824,11 +816,11 @@ export async function hooksOff(o: HooksOffOptions): Promise<number> {
         found.entry.hooks.installed = false;
         await writeInstallation(found.config, found.record);
       } catch (e) {
-        await reportWrite(e instanceof Error ? e : new Error(String(e)), path, { written: [], nothing: "" }, { out, err, line, logFile: logPath(cache) });
+        await reportWrite(e instanceof Error ? e : new Error(String(e)), path, { written: [], nothing: "" }, { out: (text) => out(text, "outcome"), err, line, logFile: logPath(cache) });
         exit ||= 1;
         continue;
       }
-      out(C40(path));
+      out(C40(path), "outcome");
       await line("written");
       continue;
     }
@@ -842,7 +834,7 @@ export async function hooksOff(o: HooksOffOptions): Promise<number> {
       if (!read) return "unusable";
       return change(read.value) === null ? "nothing" : commit(given, read, change, { backup: false, beforeRename: o.beforeRename });
     });
-    if (await reportWrite(result, given, { written: [C40(given)], nothing: C40_NONE(given) }, { out, err, line, logFile: logPath(cache) })) exit ||= 1;
+    if (await reportWrite(result, given, { written: [C40(given)], nothing: C40_NONE(given) }, { out: (text) => out(text, "outcome"), err, line, logFile: logPath(cache) })) exit ||= 1;
   }
   return exit;
 }

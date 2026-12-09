@@ -18,6 +18,7 @@ import { noProfileMessage } from "./search.mjs";
 import { readState } from "./sync.mjs";
 import { isAssistant, type Assistant, type Scope } from "./assistants.mjs";
 import type { Installation, PluginRecord } from "./installation.mjs";
+import { colourOn, labelLine, line } from "./style.mjs";
 import { sha256 } from "./write-file.mjs";
 import type { Output } from "./terminal.mjs";
 import { lstat, readFile } from "node:fs/promises";
@@ -172,12 +173,16 @@ export async function status(o: StatusOptions): Promise<number> {
   const platform = o.platform ?? process.platform;
   const cache = cacheDir(o.env, platform);
   const config = configDir(o.env, platform);
-  const log = commandLog(cache, "status", o.cliVersion, now);
-  const out = (text: string) => o.stdout.write(`${text}\n`);
+  const log = commandLog(cache, "status", o.cliVersion, now, o.env);
+  // GH-1014: each human line's label is a heading, and only the values that need action now take the `attention`
+  // role. The whole plain-text line is one string, so under --json nothing is styled (criterion 7).
+  const on = colourOn(o.stdout, o.env);
+  const errOn = colourOn(o.stderr, o.env);
+  const out = (text: string, attention = false) => o.stdout.write(`${o.json ? text : labelLine(text, attention, on)}\n`);
   try {
     const installation = await installationView(config, o.env);
     // GH-1002: an unreadable record is named on stderr, then status reports the rest of its output and exits 0.
-    if (installation.state === "invalid") o.stderr.write(`${C79(installationPath(config))}\n`);
+    if (installation.state === "invalid") o.stderr.write(`${line("progress", C79(installationPath(config)), errOn)}\n`);
     const file = credentialsPath(config);
     let read;
     try {
@@ -251,7 +256,8 @@ export async function status(o: StatusOptions): Promise<number> {
       const parts = [c ? C23(p.workspaceName, host, c.decisions, dateInWords(s.lastSuccessAt ?? c.syncedAt ?? now())) : C23_NO_COPY(p.workspaceName, host)];
       if (s.failures > 0) parts.push(C23_FAILURES(s.failures));
       if (c?.boundAreaName) parts.push(C23_ACCESS(c.boundAreaName));
-      out(parts.join(" "));
+      // GH-1014 criterion 6: a sync that failed makes the local copy stale, and is one of the three attention values.
+      out(parts.join(" "), s.failures > 0);
     }
     const repositoryText = repo ? repositoryLine(repo) : null;
     if (repositoryText) out(repositoryText);
@@ -265,21 +271,27 @@ export async function status(o: StatusOptions): Promise<number> {
     // GH-1002: each recorded assistant, its skill's state and who owns its connection, then --verify's live check.
     for (const a of installation.assistants) {
       if (!a.known) { out(C89(a.id)); continue; }
-      out(C87(ASSISTANT_NAME[a.id as Assistant], a.scope, a.skillState, a.owned));
+      // GH-1014 criterion 6: a skill or connection that is not current takes the attention role. `owned` says who
+      // wrote the connection, not whether it is current, so it is not part of this.
+      out(C87(ASSISTANT_NAME[a.id as Assistant], a.scope, a.skillState, a.owned), a.skillState !== "current");
       // GH-1003: OpenCode's two plugin files are reported beside its skill.
       if (a.plugins) out(C90(ASSISTANT_NAME[a.id as Assistant], a.plugins.server, a.plugins.hook));
     }
     if (o.verify) {
       const states = await verifyAssistants(installation.assistants, { env: o.env, cwd: o.cwd ?? process.cwd(), platform, clientTimeoutMs: o.clientTimeoutMs, record: installation.record });
-      for (const a of installation.assistants) if (a.known) out(C88(ASSISTANT_NAME[a.id as Assistant], states[a.id].state, states[a.id].endpoint ?? ""));
+      for (const a of installation.assistants) if (a.known) {
+        const state = states[a.id];
+        out(C88(ASSISTANT_NAME[a.id as Assistant], state.state, state.endpoint ?? ""), state.state !== "current");
+      }
     }
     for (const file of reminderFiles(reminders)) out(C26(file));
     if (read.state === "insecure") out(C27(file));
     if (!fts5) out(C27_FTS5(nodeVersion));
-    out(runs.p50Ms === null || runs.p95Ms === null ? C28_NONE : C28(runs.count, runs.p50Ms, runs.p95Ms, runs.deadline, runs.errors));
+    // GH-1014 criterion 6: a hook run that stopped at the time limit or errored takes the attention role.
+    out(runs.p50Ms === null || runs.p95Ms === null ? C28_NONE : C28(runs.count, runs.p50Ms, runs.p95Ms, runs.deadline, runs.errors), runs.deadline > 0 || runs.errors > 0);
     // GH-1005 item 5: the cached once-a-day check, never a network call, so `status` still makes none.
     const newer = await (await import("./self.mjs")).cachedUpdate({ env: o.env, platform, cliVersion: o.cliVersion });
-    if (newer && !o.json) o.stderr.write(`${C92(newer)}\n`);
+    if (newer && !o.json) o.stderr.write(`${line("progress", C92(newer), errOn)}\n`);
     return 0;
   } catch (error) {
     await log.error(o.stderr, errorCode(error));

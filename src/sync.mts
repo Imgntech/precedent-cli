@@ -30,6 +30,7 @@ import { commandLog, errorCode } from "./log.mjs";
 import { cacheDir, configDir, credentialsPath, deploymentHost, logPath, profileDir, syncLockPath, type Env } from "./paths.mjs";
 import { resolveRepository } from "./repository.mjs";
 import { knownRepositories } from "./session.mjs";
+import type { LineKind } from "./style.mjs";
 import type { Output } from "./terminal.mjs";
 
 /** <profileDir>/state.json (A5.4 step 1). */
@@ -261,7 +262,8 @@ export async function startBackgroundSync(profile: Profile, o: BackgroundOptions
 
 // ---- one profile ----------------------------------------------------------------------------------
 
-type Line = [Output, string];
+/** One line to print when the lock is released, with the kind its own writer chose: red only for a refused or failed line. */
+type Line = [Output, string, LineKind];
 type Ending = { result: SyncResult; lines: Line[] };
 
 /** Thrown out of an updateCredentials change so that nothing is written (settled details 15 and 37). */
@@ -277,9 +279,13 @@ class NotWritten extends Error {
  */
 export async function syncProfile(profile: Profile, o: SyncOptions): Promise<SyncResult> {
   const platform = o.platform ?? process.platform;
+  // GH-1014: styling is loaded only when a human line is written, so `hooks run`'s import graph never reaches style.mts.
+  const { colourOn, line } = await import("./style.mjs");
+  const errOn = colourOn(o.stderr, o.env);
+  const outOn = colourOn(o.stdout, o.env);
   // Settled detail 37: credentials (read by the caller), then FTS5, then the lock.
   if (!(await (o.fts5 ?? fts5Available)())) {
-    o.stderr.write(`${C27_FTS5(o.nodeVersion ?? process.versions.node)}\n`);
+    o.stderr.write(`${line("error", C27_FTS5(o.nodeVersion ?? process.versions.node), errOn)}\n`);
     return { exit: 3, outcome: "kept", code: "no_fts5" };
   }
   const cache = cacheDir(o.env, platform);
@@ -295,7 +301,7 @@ export async function syncProfile(profile: Profile, o: SyncOptions): Promise<Syn
     onWait: o.onLockWait,
   });
   if (!release) {
-    o.stderr.write(`${C22}\n`);
+    o.stderr.write(`${line("progress", C22, errOn)}\n`);
     return { exit: 6, outcome: "busy" };
   }
   let ending: Ending;
@@ -313,7 +319,10 @@ export async function syncProfile(profile: Profile, o: SyncOptions): Promise<Syn
     }
   }
   if (signedOut && ending.result.exit === 0) return { exit: 0, outcome: "deleted", code: "signed_out" };
-  for (const [stream, text] of ending.lines) stream.write(`${text}\n`);
+  for (const [stream, text, kind] of ending.lines) {
+    // The colour still comes from the stream this line is written to; the kind comes from its own writer.
+    stream.write(`${line(kind, text, stream === o.stderr ? errOn : outOn)}\n`);
+  }
   return ending.result;
 }
 
@@ -366,12 +375,15 @@ async function underLock(profile: Profile, o: SyncOptions, dir: string, config: 
   const lockedAt = now().getTime();
   const unicodeVersion = o.unicodeVersion ?? process.versions.unicode ?? "";
   const end = (result: SyncResult, ...lines: Line[]): Ending => ({ result, lines });
-  const err = (text: string): Line => [o.stderr, text];
+  // Each line carries its kind, not the stream's colour: a refused or failed line is red, a transient one is plain.
+  const out = (text: string): Line => [o.stdout, text, "outcome"];
+  const err = (text: string): Line => [o.stderr, text, "error"];
+  const note = (text: string): Line => [o.stderr, text, "progress"];
 
   await removeTemporaryCopies(dir);
   // Read fresh under the lock: another sync, a sign-in or a sign-out may have changed the profile while this one waited.
   const fresh = await readCredentials(config, platform);
-  if (fresh.state === "insecure") return end({ exit: 3, outcome: "kept", code: "insecure" }, err(C27(credentialsPath(config))));
+  if (fresh.state === "insecure") return end({ exit: 3, outcome: "kept", code: "insecure" }, note(C27(credentialsPath(config))));
   const current = fresh.state === "ok" ? fresh.credentials.profiles.find((p) => p.key === profile.key) : undefined;
   if (!current) return end({ exit: 0, outcome: "deleted", code: "signed_out" });
   const host = deploymentHost(current.deployment);
@@ -392,10 +404,13 @@ async function underLock(profile: Profile, o: SyncOptions, dir: string, config: 
     const at = now();
     if (kind === "rate_limited") {
       await save({ lastAttemptAt: at.toISOString(), retryAfterAt: new Date(at.getTime() + retryAfterMs(detail ?? null)).toISOString() });
-      return end({ exit: 6, outcome: "kept", code: "rate_limited" }, err(copy ? C18_WAIT(copyDate) : C18_WAIT_NO_COPY));
+      return end({ exit: 6, outcome: "kept", code: "rate_limited" }, note(copy ? C18_WAIT(copyDate) : C18_WAIT_NO_COPY));
     }
     await save({ failures: state.failures + 1, lastAttemptAt: at.toISOString() });
-    const text = kind === "unreachable" ? (copy ? C18(host, copyDate) : C18_NO_COPY(host)) : kind === "invalid" ? C21(host) : kind === "changed" ? C64 : C62(logPath(cache));
+    // A sync that kept changing is transient and plain; an unreachable deployment, an unreadable answer and a copy
+    // failure are failures, and red.
+    if (kind === "changed") return end({ exit: 6, outcome: "kept", code: "changed" }, note(C64));
+    const text = kind === "unreachable" ? (copy ? C18(host, copyDate) : C18_NO_COPY(host)) : kind === "invalid" ? C21(host) : C62(logPath(cache));
     return end({ exit: 6, outcome: "kept", code: kind === "copy_failed" ? detail ?? "copy_failed" : kind }, err(text));
   };
 
@@ -416,7 +431,7 @@ async function underLock(profile: Profile, o: SyncOptions, dir: string, config: 
   const notWritten = (e: unknown): Ending => {
     if (!(e instanceof NotWritten)) throw e;
     // Signed out meanwhile: the folder is deleted before the lock is released. Signed in again: leave it all to that.
-    return e.reason === "gone" ? end({ exit: 0, outcome: "deleted", code: "signed_out" }) : end({ exit: 6, outcome: "busy" }, err(C22));
+    return e.reason === "gone" ? end({ exit: 0, outcome: "deleted", code: "signed_out" }) : end({ exit: 6, outcome: "busy" }, note(C22));
   };
 
   /** A definite refusal (settled detail 25): record it, delete the folder, exit 7. */
@@ -465,7 +480,7 @@ async function underLock(profile: Profile, o: SyncOptions, dir: string, config: 
           return notWritten(e2);
         }
         if (written === "ok") break;
-        if (written === "insecure") return end({ exit: 3, outcome: "kept", code: "insecure" }, err(C27(credentialsPath(config))));
+        if (written === "insecure") return end({ exit: 3, outcome: "kept", code: "insecure" }, note(C27(credentialsPath(config))));
         if (tries === CREDENTIALS_WRITE_TRIES) return end({ exit: 6, outcome: "kept", code: "credentials_busy" }, err(C62(logPath(cache))));
       }
       heldRefreshToken = tokens.refreshToken;
@@ -545,7 +560,7 @@ async function underLock(profile: Profile, o: SyncOptions, dir: string, config: 
   const unchanged = async (result: Partial<SyncResult>): Promise<Ending> => {
     const at = now().toISOString();
     await save({ lastSuccessAt: at, lastAttemptAt: at, failures: 0, retryAfterAt: null });
-    return end({ exit: 0, outcome: "unchanged", ...result }, [o.stdout, C17(current.workspaceName, copyDate)]);
+    return end({ exit: 0, outcome: "unchanged", ...result }, out(C17(current.workspaceName, copyDate)));
   };
 
   /**
@@ -573,7 +588,7 @@ async function underLock(profile: Profile, o: SyncOptions, dir: string, config: 
       throw e;
     }
     await saveState(dir, { etag: pass.pages[0].etag, lastSuccessAt: syncedAt, lastAttemptAt: syncedAt, failures: 0, retryAfterAt: null }, platform);
-    return end({ exit: 0, outcome: "synced", items, syncedAt, ...tag }, [o.stdout, C16(items, current.workspaceName, dateInWords(syncedAt))]);
+    return end({ exit: 0, outcome: "synced", items, syncedAt, ...tag }, out(C16(items, current.workspaceName, dateInWords(syncedAt))));
   };
 
   /** One POST with the copy's ETag and bucket hashes, and every answer of settled detail 10. */
@@ -631,7 +646,7 @@ async function underLock(profile: Profile, o: SyncOptions, dir: string, config: 
     const { added, updated, removed, total } = counts;
     return end(
       { exit: 0, outcome: "synced", items: total, syncedAt, delta: true, added, updated, removed },
-      [o.stdout, changesLine(current.workspaceName, dateInWords(syncedAt), copyDate, counts, total)],
+      out(changesLine(current.workspaceName, dateInWords(syncedAt), copyDate, counts, total)),
     );
   };
 
@@ -666,7 +681,7 @@ export async function syncRepositoryIds(cache: string, profile: Profile, own: st
  */
 export async function syncAndLog(profile: Profile, o: SyncOptions, repositoryIds?: () => Promise<string[]>): Promise<SyncResult> {
   const platform = o.platform ?? process.platform;
-  const log = commandLog(cacheDir(o.env, platform), "sync", o.cliVersion, o.now ?? (() => new Date()));
+  const log = commandLog(cacheDir(o.env, platform), "sync", o.cliVersion, o.now ?? (() => new Date()), o.env);
   log.profile(profile.key);
   try {
     const r = await syncProfile(profile, repositoryIds ? { ...o, repositoryIds: await repositoryIds() } : o);
@@ -698,8 +713,12 @@ async function run(o: SyncOptions, background: boolean): Promise<number> {
   const platform = o.platform ?? process.platform;
   const cache = cacheDir(o.env, platform);
   const config = configDir(o.env, platform);
-  const newLog = () => commandLog(cache, "sync", o.cliVersion, now);
-  const err = (text: string) => o.stderr.write(`${text}\n`);
+  const newLog = () => commandLog(cache, "sync", o.cliVersion, now, o.env);
+  const { colourOn, line } = await import("./style.mjs");
+  // Each line keeps its own kind: a refusal (C-13 none, C-23 refused) is red, the C-27 notice is plain.
+  const errOn = colourOn(o.stderr, o.env);
+  const err = (text: string) => o.stderr.write(`${line("error", text, errOn)}\n`);
+  const note = (text: string) => o.stderr.write(`${line("progress", text, errOn)}\n`);
 
   let profiles: Profile[];
   // GH-854 settled detail 7: the profile and version 3 repository id of the working folder, for a terminal sync.
@@ -707,7 +726,7 @@ async function run(o: SyncOptions, background: boolean): Promise<number> {
   try {
     const read = await readCredentials(config, platform);
     if (read.state === "insecure") {
-      err(C27(credentialsPath(config)));
+      note(C27(credentialsPath(config)));
       await newLog().line("kept", "insecure");
       return 3;
     }
