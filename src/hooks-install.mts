@@ -1,17 +1,21 @@
-// precedent hooks on and hooks off (A11, as GH-855's settled details change it). Precedent's entries go only in the
-// person's own Claude Code and Codex settings, only after a yes typed in a terminal, and are recognised by their
-// command shape (A11.3), so that hooks off never removes another tool's hooks. A repository's settings files are only
-// read, to report an older reminder (A11.6), and never written.
+// precedent hooks on and hooks off (A11, as GH-855's settled details change it, and as GH-1049 follows setup's scope).
+// Precedent's entries go in the file the installation record names for each assistant: the person's own Claude Code
+// and Codex settings in user scope, or the repository's own `.claude/settings.local.json` or `.codex/hooks.json` in
+// project scope. They are written only after a yes typed in a terminal, and are recognised by their command shape
+// (A11.3), so that hooks off never removes another tool's hooks. A repository's other settings files are only read, to
+// report an older reminder (A11.6), and never written.
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { link, lstat, mkdir, open, readFile, realpath, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { ASSISTANTS, ASSISTANT_NAME, configFolder, foundAssistants, hookPluginPath, isAssistant, type Assistant } from "./assistants.mjs";
+import { ASSISTANTS, ASSISTANT_NAME, configFolder, foundAssistants, hookPluginPath, isAssistant, settingsPath, type Assistant, type Scope } from "./assistants.mjs";
 import {
-  C25_ON, C26, C35, C35A, C36, C37, C38, C39, C40, C40_NONE, C62, C63D, C63E, C63F, C63I, C66, C80, C81, C81_FILE, C82, HOOK_STATUS_MESSAGE,
+  C25_ON, C26, C35, C35A, C36, C37, C38, C39, C40, C40_NONE, C62, C63D, C63E, C63F, C63I, C66, C80, C81, C81_FILE, C82, C108, C110,
+  HOOK_STATUS_MESSAGE,
 } from "./copy.mjs";
 import { readInstallation, writeInstallation, type AssistantRecord, type Installation } from "./installation.mjs";
-import { HOOK_TIMEOUT_S, PROJECT_SETTINGS_MAX_BYTES, SETTINGS_WRITE_TRIES, TEMP_NAME_TRIES } from "./limits.mjs";
+import { HOOK_TIMEOUT_S, GIT_CHECK_TIMEOUT_MS, PROJECT_SETTINGS_MAX_BYTES, SETTINGS_WRITE_TRIES, TEMP_NAME_TRIES } from "./limits.mjs";
 import { commandLog, errorCode } from "./log.mjs";
 import { cacheDir, configDir, homeDir, logPath, type Env } from "./paths.mjs";
 import { hookPlugin, pluginKind, pluginPaths } from "./plugin.mjs";
@@ -22,14 +26,9 @@ import { ask, isTty, type Output } from "./terminal.mjs";
 import { sha256, writeFileAtomic } from "./write-file.mjs";
 
 // GH-1002: the assistant differences moved to `assistants.mts`; these four are re-exported so `setup.mts` and
-// `status.mts` keep their imports.
+// `status.mts` keep their imports. GH-1049: `settingsPath` moved there too, so `hookSettingsPath` can build on it.
 export type { Assistant };
-export { ASSISTANTS, ASSISTANT_NAME, configFolder };
-
-/** The user settings file each assistant reads its hooks from. Every string and `status` name it as given (settled detail 41). */
-export function settingsPath(assistant: Assistant, env: Env): string {
-  return join(configFolder(assistant, env), assistant === "claude-code" ? "settings.json" : "hooks.json");
-}
+export { ASSISTANTS, ASSISTANT_NAME, configFolder, settingsPath };
 
 const isDirectory = (path: string) => stat(path).then((s) => s.isDirectory(), () => false);
 
@@ -546,7 +545,9 @@ export async function hookStates(env: Env, record?: Installation | null): Promis
       const paths = pluginPaths(text);
       return { ...off, on: true, events: ["UserPromptSubmit"], nodePathExists: paths ? await pathExists(paths.node) : null, cliPathExists: paths ? await pathExists(paths.cli) : null };
     }
-    const file = settingsPath(assistant, env);
+    // GH-1049: a recorded assistant keeps its hooks in the file the record names, which is the project file for a
+    // project install; without a record, or an entry for this assistant, the user settings file is used as before.
+    const file = record?.assistants[assistant]?.hooks.file ?? settingsPath(assistant, env);
     const folderExists = await isDirectory(configFolder(assistant, env));
     const off: HookState = { assistant, file, on: false, events: [], nodePathExists: null, cliPathExists: null, folderExists };
     // Any file that parses: the handlers of its well-formed groups count, even when writing would refuse the file.
@@ -583,7 +584,8 @@ export type HooksOnOptions = {
   assistant?: string;
   /**
    * GH-1002: the settings file to write, when it is not the one the environment names. `setup` and `upgrade` pass a
-   * recorded path here. Defaults to `settingsPath(assistant, env)`.
+   * recorded path here. GH-1049: defaults to the file the installation record names, or `settingsPath(assistant, env)`
+   * when there is no record.
    */
   file?: string;
   now?: () => Date;
@@ -602,9 +604,10 @@ type Report = { out: (text: string) => void; err: (text: string) => void; line: 
 
 /**
  * What one assistant's write ends in, the same for hooks on and off: the lines printed and logged. `done` is printed
- * when the file was written (`written`) or needed no change (`nothing`). Resolves true when the step failed (exit 1).
+ * when the file was written (`written`) or needed no change (`nothing`; null prints nothing, for a step whose own line
+ * already showed). Resolves true when the step failed (exit 1).
  */
-async function reportWrite(result: Commit | Error, given: string, done: { written: string[]; nothing: string }, r: Report): Promise<boolean> {
+async function reportWrite(result: Commit | Error, given: string, done: { written: string[]; nothing: string | null }, r: Report): Promise<boolean> {
   if (result instanceof Error) {
     r.err(C62(r.logFile));
     await r.line("error", errorCode(result));
@@ -622,7 +625,7 @@ async function reportWrite(result: Commit | Error, given: string, done: { writte
     return true;
   }
   if (result === "nothing") {
-    r.out(done.nothing);
+    if (done.nothing !== null) r.out(done.nothing);
     await r.line("unchanged");
     return false;
   }
@@ -633,6 +636,43 @@ async function reportWrite(result: Commit | Error, given: string, done: { writte
 
 /** The step's result, or the error it threw, so reportWrite handles both. */
 const attempt = (step: () => Promise<Commit>): Promise<Commit | Error> => step().catch((e: unknown) => (e instanceof Error ? e : new Error(String(e))));
+
+/** GH-1049: what removing Precedent's handlers from one settings file ends in, as `commit` and `readSettings` report it. */
+export type HooksRemoval = "written" | "nothing" | "unusable" | "changed" | Error;
+
+/**
+ * GH-1049: removes only Precedent's handlers from one settings file, the routine `hooks off` runs for a single file.
+ * It prints nothing: `hooks off` reports the result itself, and setup's scope move reports through its own plan. The
+ * result is what the caller maps to the same messages, so a scope move fails exactly as `hooks off` fails.
+ */
+export async function removePrecedentHooks(assistant: Assistant, given: string, beforeRename?: HooksOnOptions["beforeRename"]): Promise<HooksRemoval> {
+  const change = (v: Json) => {
+    const r = withoutPrecedent(assistant, v);
+    return r.removed > 0 ? r.value : null;
+  };
+  return attempt(async () => {
+    const read = await readSettings(given);
+    if (!read) return "unusable";
+    return change(read.value) === null ? "nothing" : commit(given, read, change, { backup: false, beforeRename });
+  });
+}
+
+/**
+ * GH-1049: whether a project hook file is not covered by `.gitignore`, so the hint to keep it out of commits is
+ * printed. True when `git check-ignore` exits 1 (not ignored), or git cannot be started; false when it exits 0
+ * (already ignored) or 128 (not a repository), or the call times out. `execFile` with fixed arguments and no shell,
+ * and the file after `--`, so a path can never become an option.
+ */
+function notIgnored(root: string, file: string): Promise<boolean> {
+  return new Promise((resolveNotIgnored) => {
+    const done = (error: (Error & { code?: unknown; killed?: boolean }) | null) => {
+      if (!error || error.killed) return resolveNotIgnored(false);
+      if (error.code === 1 || typeof error.code === "string") return resolveNotIgnored(true);
+      resolveNotIgnored(false);
+    };
+    execFile("git", ["-C", root, "check-ignore", "-q", "--", file], { timeout: GIT_CHECK_TIMEOUT_MS, windowsHide: true }, done);
+  });
+}
 
 /** `precedent hooks on [--assistant <name>]`. */
 export async function hooksOn(o: HooksOnOptions): Promise<number> {
@@ -669,6 +709,10 @@ export async function runHooksOn(o: HooksOnOptions): Promise<HooksOnResult> {
     await log.line("refused", "no_assistant");
     return { exit: 2, fileFailed: false };
   }
+  // GH-1049: the record names the file each recorded assistant's hooks go in, which is the project file for a
+  // project install. With no record, or no entry for an assistant, the user settings file is used as before.
+  const recordState = await readInstallation(configDir(o.env, platform), o.env);
+  const record = recordState.state === "ok" ? recordState.record : null;
   for (const file of reminderFiles(await olderReminders(o.env, o.cwd))) out(C26(file));
 
   const terminal = isTty(o.stdin) && isTty(o.stdout);
@@ -725,7 +769,7 @@ export async function runHooksOn(o: HooksOnOptions): Promise<HooksOnResult> {
         fail(8);
         continue;
       }
-      if (!introduced) o.stdout.write(`${styleLine("progress", C35A("opencode"), outOn)}\n\n`);
+      if (!introduced) o.stdout.write(`${styleLine("progress", C35A("opencode", found.entry.scope, path), outOn)}\n\n`);
       introduced = true;
       if (!(await ask(C35(name, path), { stdin: o.stdin, output: o.stdout }))) { err(C38); await line("declined"); fail(8); continue; }
       const written = await writeOpencodeHook(path, bytes, hookFile, recordedHash);
@@ -733,9 +777,16 @@ export async function runHooksOn(o: HooksOnOptions): Promise<HooksOnResult> {
       if (!(await save(sha256(bytes)))) { await rm(path, { force: true }).catch(() => undefined); fail(1, true); continue; }
       out(C66(name, path), "outcome");
       await line("written");
+      // GH-1049: a project plugin holds this computer's paths, so setup's hint to keep it out of commits is printed.
+      if (found.entry.scope === "project" && found.entry.root && await notIgnored(found.entry.root, path)) out(C110(path));
       continue;
     }
-    const given = o.file ?? settingsPath(assistant, o.env);
+    const userFile = settingsPath(assistant, o.env);
+    const entry = record?.assistants[assistant];
+    // GH-1049: an explicit `file` (upgrade) wins; then the recorded file; then the user settings file.
+    const given = o.file ?? entry?.hooks.file ?? userFile;
+    const scope: Scope = entry?.scope ?? "user";
+    const projectRoot = scope === "project" ? entry?.root ?? "" : "";
     const written = { written: assistant === "codex" ? [C66(name, given), C36] : [C66(name, given)], nothing: C25_ON(name, given) };
     try {
       const read = await readSettings(given);
@@ -750,8 +801,12 @@ export async function runHooksOn(o: HooksOnOptions): Promise<HooksOnResult> {
         fail(8);
         continue;
       }
-      if (!introduced) o.stdout.write(`${styleLine("progress", C35A(assistant), outOn)}\n\n`);
+      if (!introduced) o.stdout.write(`${styleLine("progress", C35A(assistant, scope, given), outOn)}\n\n`);
       introduced = true;
+      // GH-1049: when this writes a project file and the user file also holds Precedent's handlers, C-108 warns before
+      // the question and, on yes, the handlers are removed from the user file after the write so they do not run twice.
+      const alsoUser = given !== userFile && precedentHandlers(assistant, await parseFile(userFile, Infinity)).length > 0;
+      if (alsoUser) out(C108(name, userFile));
       if (!(await ask(C35(name, given), { stdin: o.stdin, output: o.stdout }))) {
         err(C38);
         await line("declined");
@@ -760,7 +815,15 @@ export async function runHooksOn(o: HooksOnOptions): Promise<HooksOnResult> {
       }
       const change = (v: Json) => (upToDate(assistant, v, o.nodePath, o.cliPath) ? null : withPrecedent(assistant, withoutPrecedent(assistant, v).value, o.nodePath, o.cliPath));
       const result = await attempt(() => commit(given, read, change, { backup: true, beforeRename: o.beforeRename }));
-      if (await reportWrite(result, given, written, report)) fail(1, true);
+      if (await reportWrite(result, given, written, report)) { fail(1, true); continue; }
+      // GH-1049: a project hook file holds this computer's paths, so setup's hint to keep it out of commits is printed.
+      if (projectRoot && await notIgnored(projectRoot, given)) out(C110(given));
+      // GH-1049: on yes, the handlers are removed from the user file after the project file is written, so they do not
+      // run twice. It reports through the same routine hooks off uses; its own line (C-66 above) already showed.
+      if (alsoUser) {
+        const removal = await removePrecedentHooks(assistant, userFile, o.beforeRename);
+        if (await reportWrite(removal, userFile, { written: [], nothing: null }, report)) fail(1, true);
+      }
     } catch (e) {
       await reportWrite(e instanceof Error ? e : new Error(String(e)), given, written, report);
       fail(1, true);
@@ -789,6 +852,10 @@ export async function hooksOff(o: HooksOffOptions): Promise<number> {
     await log.line("refused", "no_assistant");
     return 2;
   }
+  // GH-1049: the record names the file each recorded assistant's hooks are in, which is the project file for a
+  // project install. With no record, or no entry for an assistant, the user settings file is used as before.
+  const recordState = await readInstallation(configDir(o.env, platform), o.env);
+  const record = recordState.state === "ok" ? recordState.record : null;
   let exit = 0;
   for (const assistant of chosen) {
     const line: Line = (outcome, code) => log.line(outcome, code, undefined, { assistant });
@@ -824,16 +891,8 @@ export async function hooksOff(o: HooksOffOptions): Promise<number> {
       await line("written");
       continue;
     }
-    const given = o.file ?? settingsPath(assistant, o.env);
-    const change = (v: Json) => {
-      const r = withoutPrecedent(assistant, v);
-      return r.removed > 0 ? r.value : null;
-    };
-    const result = await attempt(async () => {
-      const read = await readSettings(given);
-      if (!read) return "unusable";
-      return change(read.value) === null ? "nothing" : commit(given, read, change, { backup: false, beforeRename: o.beforeRename });
-    });
+    const given = o.file ?? record?.assistants[assistant]?.hooks.file ?? settingsPath(assistant, o.env);
+    const result = await removePrecedentHooks(assistant, given, o.beforeRename);
     if (await reportWrite(result, given, { written: [C40(given)], nothing: C40_NONE(given) }, { out: (text) => out(text, "outcome"), err, line, logFile: logPath(cache) })) exit ||= 1;
   }
   return exit;

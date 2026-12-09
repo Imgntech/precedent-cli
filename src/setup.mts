@@ -4,12 +4,12 @@
 // it writes nothing into this folder. GH-1015: in a terminal it draws the whole flow with @clack/prompts (intro, the
 // scope and assistant questions, the plan note, the one confirmation, the sync spinner and the outro), through
 // `./vendor.mjs`; --scope, --assistant, --yes and --json keep the plain flow.
-import { ASSISTANTS, ASSISTANT_NAME, BINARY, binaryOnPath, configFolder, foundAssistants, isAssistant, isScope, mcpUrl, type Assistant, type Scope } from "./assistants.mjs";
+import { ASSISTANTS, ASSISTANT_NAME, BINARY, binaryOnPath, configFolder, foundAssistants, hookSettingsPath, isAssistant, isScope, mcpUrl, type Assistant, type Scope } from "./assistants.mjs";
 import {
-  C14, C15, C15_NO_FILE, C41, C41_OFF, C62, C63C, C63E, C63H, C73, C73_DECLINED, C73_NO_TTY, C73_QUESTION, C75, C77, C78, C92, C93, C94, C95, C96,
+  C14, C14_OTHER, C15, C15_NO_FILE, C41, C41_OFF, C62, C63C, C63E, C63H, C73, C73_DECLINED, C73_NO_TTY, C73_QUESTION, C75, C77, C78, C92, C93, C94, C95, C96,
   C102, C102_USER, C102_USER_HINT, C102_PROJECT, C102_PROJECT_NONE, C103, C103_NOT_FOUND, C103_NO_BINARY, C103_CODEX_PROJECT, C104_TITLE, C104_LINE,
   C104_LINE_CODEX_PROJECT, C104_REPLACING, C104_REPLACING_UNKNOWN, C104_ACCOUNT, C104_REPOSITORY, C104_HOOKS, C105_QUESTION, C105_REPLACING,
-  C105_REPLACING_UNKNOWN, C106_INTRO, C106_INSTALLING, C106_SYNCING, C106_OUTRO, C107, joinWithAnd,
+  C105_REPLACING_UNKNOWN, C106_INTRO, C106_INSTALLING, C106_SYNCING, C106_OUTRO, C107, C109, joinWithAnd,
 } from "./copy.mjs";
 import { profileKey, readCredentials, type Profile } from "./credentials.mjs";
 import { hookStates, runHooksOn, type HooksOnOptions } from "./hooks-install.mjs";
@@ -25,7 +25,7 @@ import { syncAndLog, syncRepositoryIds, type SyncOptions } from "./sync.mjs";
 import { asWritable, ask, isTty, type Output } from "./terminal.mjs";
 import { sha256 } from "./write-file.mjs";
 import { readFile } from "node:fs/promises";
-import { basename, dirname } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
@@ -258,13 +258,25 @@ async function run(o: SetupOptions, log: CommandLog, platform: NodeJS.Platform):
     }),
   };
 
+  // GH-1049: when an existing record has this assistant's hooks installed in a file this scope or root move leaves
+  // behind, the plan names it with C-109 directly after the assistant's line. The installer removes the handlers below;
+  // this only reads the record.
+  const existing = await readInstallation(config, o.env);
+  const previousHooksFile = (id: Assistant): string | null => {
+    if (id === "opencode" || existing.state !== "ok") return null;
+    const previous = existing.record.assistants[id];
+    if (!previous?.hooks.installed || previous.hooks.file === undefined) return null;
+    return previous.hooks.file === hookSettingsPath(id, o.env, resolve(root), scope) ? null : previous.hooks.file;
+  };
+
   if (interactive && clack) {
     // GH-1015 item 6: the plan, then the one confirmation. A No or a cancel changes nothing.
-    const lines = plan.assistants.map((entry) => {
+    const lines = plan.assistants.flatMap((entry) => {
       const name = ASSISTANT_NAME[entry.id];
       let text = entry.id === "codex" && scope === "project" ? C104_LINE_CODEX_PROJECT(name) : C104_LINE(name);
       if (entry.replaces !== undefined) text += entry.replaces === null ? C104_REPLACING_UNKNOWN : C104_REPLACING(entry.replaces);
-      return text;
+      const moving = previousHooksFile(entry.id);
+      return moving === null ? [text] : [text, C109(name, moving)];
     });
     // The `chosen` role marks the place the install will go, indigo's "place and choice" (DESIGN.md).
     lines.push(paint("chosen", scope === "user" ? C104_ACCOUNT : C104_REPOSITORY(root), colourOn(o.stderr, o.env)));
@@ -277,6 +289,9 @@ async function run(o: SetupOptions, log: CommandLog, platform: NodeJS.Platform):
     // GH-1015 item 5: the plain flow prints the replacement line as progress.
     for (const entry of plan.assistants) {
       if (entry.replaces !== undefined) human.progress(entry.replaces === null ? C105_REPLACING_UNKNOWN : C105_REPLACING(entry.replaces));
+      // GH-1049: the plain flow names a moved hooks file too, so --yes shows the same line as the drawn plan.
+      const moving = previousHooksFile(entry.id);
+      if (moving !== null) human.progress(C109(ASSISTANT_NAME[entry.id], moving));
     }
     if (!o.yes) {
       // GH-1014: the question is drawn on stderr, so stderr, not stdout, must be a terminal.
@@ -334,38 +349,55 @@ async function run(o: SetupOptions, log: CommandLog, platform: NodeJS.Platform):
   }
   const record = installed.record!;
 
-  // 6. The project steps, when .precedent.json names a workspace.
+  // 6. The project steps, when .precedent.json names a workspace. GH-1049: a failure here is recorded, not returned,
+  // so step 7 and the record write still run, and the hooks offer does not depend on the sign-in or the sync succeeding.
+  let projectFailure: { code: string; message: string; exit: number } | null = null;
   let summary: { workspaceName: string; decisions: number } | null = null;
   if (project) {
-    const key = profileKey(deployment, project.workspaceId.toLowerCase());
-    let profile = await liveProfile(config, key, platform);
-    if (!profile) {
-      const code = await signIn({ ...o.signIn, deployment, env: o.env, stdout: o.json ? o.stderr : o.stdout, stderr: o.stderr, cliVersion: o.cliVersion, now, platform });
-      if (code !== 0) return failed("sign_in", "", code);
-      profile = await liveProfile(config, key, platform);
-      if (!profile) return failed("sign_in", C14(deployment), 3);
+    // A ref object: the callback assigns after `signIn`, which TypeScript's control flow cannot track on a plain let.
+    const signedIn: { current: { id: string; name: string } | null } = { current: null };
+    project: {
+      const key = profileKey(deployment, project.workspaceId.toLowerCase());
+      let profile = await liveProfile(config, key, platform);
+      if (!profile) {
+        const code = await signIn({
+          ...o.signIn, onSignedIn: (workspace) => { signedIn.current = workspace; }, workspaceHint: project.workspaceId, deployment, env: o.env,
+          stdout: o.json ? o.stderr : o.stdout, stderr: o.stderr, cliVersion: o.cliVersion, now, platform,
+        });
+        // signIn printed its own message; setup names only the step.
+        if (code !== 0) { projectFailure = { code: "sign_in", message: "", exit: code }; break project; }
+        profile = await liveProfile(config, key, platform);
+        if (!profile) {
+          // GH-1049: when the person just signed in to another workspace, C-14 names it rather than reading as if
+          // no sign-in happened.
+          const other = signedIn.current;
+          const message = other && other.id !== project.workspaceId.toLowerCase() ? C14_OTHER(other.name, deployment) : C14(deployment);
+          projectFailure = { code: "sign_in", message, exit: 3 };
+          break project;
+        }
+      }
+      const own = project.version === 3 ? project.repositoryId.toLowerCase() : null;
+      // GH-1015 item 7: in the interactive flow the sync runs inside a clack spinner, and its own result line replaces
+      // the spinner; elsewhere its lines go straight to their stream, as today.
+      const syncOut = bufferOutput(o.json ? o.stderr : o.stdout);
+      const syncErr = bufferOutput(o.stderr);
+      const spin = interactive && clack ? clack.spinner({ output: asWritable(o.stderr) }) : null;
+      spin?.start(C106_SYNCING);
+      const synced = await syncAndLog(profile, { ...o.sync, env: o.env, stdout: syncOut, stderr: syncErr, cliVersion: o.cliVersion, now, platform }, () => syncRepositoryIds(cache, profile, own));
+      if (spin) {
+        // The result line on success, or the failure line, replaces the spinner; when the result showed, the failure
+        // text (if any) follows it, so nothing is dropped.
+        spin.stop((syncOut.text || syncErr.text).replace(/\n+$/, ""));
+        if (syncOut.text) o.stderr.write(syncErr.text);
+      } else {
+        (o.json ? o.stderr : o.stdout).write(syncOut.text);
+        o.stderr.write(syncErr.text);
+      }
+      if (synced.exit !== 0) { projectFailure = { code: "sync", message: "", exit: synced.exit }; break project; }
+      const copy = await readCopySummary(profileDir(cache, profile.deployment, profile.workspaceId));
+      if (!copy) { projectFailure = { code: "sync", message: C62(logPath(cache)), exit: 1 }; break project; }
+      summary = { workspaceName: profile.workspaceName, decisions: copy.decisions };
     }
-    const own = project.version === 3 ? project.repositoryId.toLowerCase() : null;
-    // GH-1015 item 7: in the interactive flow the sync runs inside a clack spinner, and its own result line replaces
-    // the spinner; elsewhere its lines go straight to their stream, as today.
-    const syncOut = bufferOutput(o.json ? o.stderr : o.stdout);
-    const syncErr = bufferOutput(o.stderr);
-    const spin = interactive && clack ? clack.spinner({ output: asWritable(o.stderr) }) : null;
-    spin?.start(C106_SYNCING);
-    const synced = await syncAndLog(profile, { ...o.sync, env: o.env, stdout: syncOut, stderr: syncErr, cliVersion: o.cliVersion, now, platform }, () => syncRepositoryIds(cache, profile, own));
-    if (spin) {
-      // The result line on success, or the failure line, replaces the spinner; when the result showed, the failure
-      // text (if any) follows it, so nothing is dropped.
-      spin.stop((syncOut.text || syncErr.text).replace(/\n+$/, ""));
-      if (syncOut.text) o.stderr.write(syncErr.text);
-    } else {
-      (o.json ? o.stderr : o.stdout).write(syncOut.text);
-      o.stderr.write(syncErr.text);
-    }
-    if (synced.exit !== 0) return failed("sync", "", synced.exit);
-    const copy = await readCopySummary(profileDir(cache, profile.deployment, profile.workspaceId));
-    if (!copy) return failed("sync", C62(logPath(cache)), 1);
-    summary = { workspaceName: profile.workspaceName, decisions: copy.decisions };
   }
 
   // 7. Offer hooks once per chosen assistant, after the project steps and after the install; the run offers them
@@ -373,9 +405,12 @@ async function run(o: SetupOptions, log: CommandLog, platform: NodeJS.Platform):
   let hooksFailed = false;
   if (withHooks) {
     for (const id of chosen) {
+      // GH-1049: the record installPlan returned names the file this assistant's hooks go in, which is the project
+      // file for a project install. OpenCode's hook is a plugin, so its file is left to `hooks on` itself.
       const result = await runHooksOn({
         env: o.env, stdin: o.stdin, stdout: o.stderr, stderr: o.stderr, cwd: o.cwd, cliVersion: o.cliVersion,
         cliPath, nodePath: o.nodePath, now, platform, assistant: id, beforeRename: o.beforeRename,
+        file: id === "opencode" ? undefined : record.assistants[id]?.hooks.file,
       });
       if (result.fileFailed) hooksFailed = true;
     }
@@ -401,13 +436,19 @@ async function run(o: SetupOptions, log: CommandLog, platform: NodeJS.Platform):
   if (summary) {
     // GH-1015 item 7: an outcome line, printed through clack's success symbol in the interactive flow.
     human.outcome(on.length > 0 ? C41(summary.workspaceName, summary.decisions, on.map((id) => ASSISTANT_NAME[id]).join(", ")) : C41_OFF(summary.workspaceName, summary.decisions));
-  } else if (installed.installed.length > 0) {
-    // C-15 with no .precedent.json, only when this run installed something.
+  } else if (projectFailure === null && installed.installed.length > 0) {
+    // C-15 with no .precedent.json, only when this run installed something and no project step failed.
     human.outcome(C15_NO_FILE);
   }
-  if (hooksFailed) return failed("hooks", "", 1);
-
+  // GH-1049: the record is written before any failure is returned, so the assistant stays installed and the hooks
+  // offer survives a failed sign-in or sync.
   await writeInstallation(config, final);
+  if (hooksFailed) {
+    // The hooks failure decides the exit code; a project failure's own message is still printed before it.
+    if (projectFailure?.message) human.err(projectFailure.message);
+    return failed("hooks", "", 1);
+  }
+  if (projectFailure) return failed(projectFailure.code, projectFailure.message, projectFailure.exit);
   if (interactive && clack) clack.outro(C106_OUTRO, { output: asWritable(o.stderr) });
   await log.line("finished");
   emitJson(true, deployment, installed.bundleVersion, null);

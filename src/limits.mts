@@ -70,6 +70,7 @@ export const HEADER_MAX_FOLDERS = 5;           // folder parts C-42 names before
 export const PROJECT_SETTINGS_MAX_BYTES = 1_048_576; // a repository's settings files, read only for older reminders (GH-855 settled detail 41)
 export const SETTINGS_WRITE_TRIES = 3;             // hooks on and off: attempts when another program changes the file (settled detail 18)
 export const TEMP_NAME_TRIES = 5;                  // hooks on and off: random temporary names tried before giving up on EEXIST
+export const GIT_CHECK_TIMEOUT_MS = 2_000;         // GH-1049: the `git check-ignore` behind the project-file commit hint
 
 // GH-1001/GH-1002: the skill bundle `setup`, `upgrade` and `uninstall` fetch from <deployment>/integrations/precedent.
 export const BUNDLE_MAX_BYTES = 1_048_576;         // a body beyond this is not read (GH-1002)

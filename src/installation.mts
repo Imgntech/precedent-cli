@@ -11,14 +11,14 @@ import { randomBytes } from "node:crypto";
 import { lstat, mkdir, readFile, rename, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
-  ASSISTANT_NAME, BINARY, binaryOnPath, clientArgv, configFolder, isAssistant, isScope, mcpAdd, mcpGet, mcpRemove, mcpUrl, opencodeSkillPaths,
-  SERVER_NAME, hookPluginPath, serverPluginPath, skillPath, type Assistant, type Scope,
+  ASSISTANT_NAME, BINARY, binaryOnPath, clientArgv, configFolder, hookSettingsPath, isAssistant, isScope, mcpAdd, mcpGet, mcpRemove, mcpUrl, opencodeSkillPaths,
+  SERVER_NAME, hookPluginPath, serverPluginPath, skillPath, settingsPath, type Assistant, type Scope,
 } from "./assistants.mjs";
 import {
-  C62, C63C, C74, C74_CURRENT, C75, C75_SILENT, C75_TIMEOUT, C75_UNSAFE, C76, C78, C79, C80, C81, C81_FILE, C81_PARENT, C82, C83,
+  C39, C62, C63C, C74, C74_CURRENT, C75, C75_SILENT, C75_TIMEOUT, C75_UNSAFE, C76, C78, C79, C80, C81, C81_FILE, C81_PARENT, C82, C83,
   C85, C86, C89, C91, C92, C97, C99,
 } from "./copy.mjs";
-import { hooksOff, runHooksOn, settingsPath } from "./hooks-install.mjs";
+import { hooksOff, removePrecedentHooks, runHooksOn } from "./hooks-install.mjs";
 import { request } from "./http.mjs";
 import { BUNDLE_MAX_BYTES, BUNDLE_TIMEOUT_MS, CLIENT_TIMEOUT_MS } from "./limits.mjs";
 import { commandLog } from "./log.mjs";
@@ -83,8 +83,9 @@ function parsePlugins(plugins: unknown, env: Env, root: string, scope: Scope, in
  * record can never point the CLI at a file outside a skill path (settled ruling 1). OpenCode may also name the derived
  * path of Claude Code (only when `$CLAUDE_CONFIG_DIR` is unset, settled 13) or Codex, the skill it may adopt; its
  * plugin paths are derived and checked the same way. An unknown assistant id is tolerated, needs no derived path, and
- * is never deleted; a known assistant's hooks file must be the one this environment derives from `settingsPath` (not
- * for OpenCode, whose hook is a plugin), and the deployment must be a real deployment origin.
+ * is never deleted; a known assistant's hooks file must be the one this environment derives from `hookSettingsPath`
+ * (or, for a project entry CLI 0.2.0 wrote, the user path `settingsPath` names), not for OpenCode, whose hook is a
+ * plugin, and the deployment must be a real deployment origin.
  */
 export function parseInstallation(value: unknown, env: Env): Installation | null {
   if (!isPlainObject(value) || value.schema !== INSTALLATION_SCHEMA) return null;
@@ -125,7 +126,9 @@ export function parseInstallation(value: unknown, env: Env): Installation | null
     } else {
       path = skillPath(id, env, root, entry.scope);
       if (entry.skill !== path) return null;
-      if (hooks.file !== settingsPath(id, env)) return null;
+      // GH-1049: a project entry's hooks file is the repository file this environment derives; a record written by
+      // CLI 0.2.0 for a project entry holds the user path instead, which is accepted so it still loads.
+      if (hooks.file !== hookSettingsPath(id, env, root, entry.scope) && hooks.file !== settingsPath(id, env)) return null;
     }
     if (!isPlainObject(skills[path])) return null;
     derived.add(path);
@@ -514,7 +517,8 @@ export async function installPlan(o: InstallOptions): Promise<InstallOutcome> {
   const skillHash = sha256(skillBytes);
   const ourUrl = mcpUrl(o.deployment);
 
-  // Refusals first, before any write.
+  // Refusals first, before the skill and the record are written. GH-1049: for a moved assistant this pass also removes
+  // the old hooks, so a file that cannot be changed stops the run with nothing written.
   type PluginPre = { kind: PluginKind; path: string; hash: string | null; exists: boolean };
   type Pre = {
     plan: PlanAssistant;
@@ -531,6 +535,8 @@ export async function installPlan(o: InstallOptions): Promise<InstallOutcome> {
     mcp: McpRead;
     /** GH-1015 item 5: the endpoint a live connection at another address holds, or null when unreadable. */
     replaces: string | null | undefined;
+    /** GH-1049: the recorded hooks file to move Precedent's handlers out of, when a scope or root change moves them. */
+    moveHooksFrom: string | null;
   };
   const pre: Pre[] = [];
   for (const plan of o.plan.assistants) {
@@ -586,7 +592,7 @@ export async function installPlan(o: InstallOptions): Promise<InstallOutcome> {
           stale.push({ kind, path: recorded.path });
         }
       }
-      pre.push({ plan, path: chosen, hash, exists: info !== null, entry: true, binary: "", plugins: pluginPaths, stale, mcp: { kind: "absent" }, replaces: undefined });
+      pre.push({ plan, path: chosen, hash, exists: info !== null, entry: true, binary: "", plugins: pluginPaths, stale, mcp: { kind: "absent" }, replaces: undefined, moveHooksFrom: null });
       continue;
     }
     const binary = await binaryOnPath(plan.id, o.env, o.platform);
@@ -609,7 +615,18 @@ export async function installPlan(o: InstallOptions): Promise<InstallOutcome> {
       if (!known) return fail("skill", C80(path));
       if (hash !== known.sha256) return fail("skill", C82(path));
     }
-    pre.push({ plan, path, hash, exists: info !== null, entry: mcp.kind === "present", binary, plugins: [], stale: [], mcp, replaces });
+    // GH-1049: a change of scope or root moves this assistant's hooks. The removal runs now, in the refusals before
+    // the skill and the record are written, so a file that cannot be changed stops the run with nothing written; the
+    // loop below records `installed: false`.
+    const previousEntry = record.assistants[plan.id];
+    const hookFile = hookSettingsPath(plan.id, o.env, projRoot, plan.scope);
+    const moveHooksFrom = previousEntry?.hooks.installed && previousEntry.hooks.file !== hookFile ? previousEntry.hooks.file ?? null : null;
+    if (moveHooksFrom !== null) {
+      const removal = await removePrecedentHooks(plan.id, moveHooksFrom);
+      if (removal instanceof Error || removal === "changed") return fail("hooks", C62(logPath(cacheDir(o.env))));
+      if (removal === "unusable") return fail("hooks", C39(moveHooksFrom));
+    }
+    pre.push({ plan, path, hash, exists: info !== null, entry: mcp.kind === "present", binary, plugins: [], stale: [], mcp, replaces, moveHooksFrom });
   }
 
   const files: { path: string; sha256: string }[] = [];
@@ -687,7 +704,8 @@ export async function installPlan(o: InstallOptions): Promise<InstallOutcome> {
         ...(item.plan.scope === "project" ? { root: projRoot } : {}),
         skill: item.path,
         mcp: { serverName: SERVER_NAME, endpoint: ourUrl, scope: id === "codex" ? "user" : item.plan.scope, owned: previous?.mcp.owned ?? false },
-        hooks: { installed: previous?.hooks.installed ?? false, file: settingsPath(id, o.env) },
+        // GH-1049: a moved assistant's hooks were removed in the refusals above, so the record says they are off.
+        hooks: { installed: item.moveHooksFrom !== null ? false : previous?.hooks.installed ?? false, file: hookSettingsPath(id, o.env, projRoot, item.plan.scope) },
       };
     }
     // Persist the record before any client command, so a failure never leaves bytes on disk with no record. If the

@@ -200,7 +200,7 @@ export async function main(argv: string[], io: MainIo): Promise<number> {
   }
   if (command === "sign-in") {
     const { signIn } = await import("./sign-in.mjs");
-    return signIn({ ...common, deployment: parsed.values.deployment as string | undefined });
+    return signIn({ ...common, deployment: parsed.values.deployment as string | undefined, workspaceHint: await signInHint(cwd, parsed.values.deployment as string | undefined) });
   }
   if (command === "sign-out") {
     const { signOut } = await import("./sign-out.mjs");
@@ -232,6 +232,25 @@ function isEntry(): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * GH-1049: the working folder's `.precedent.json` workspace, so `precedent sign-in` starts the approval page's
+ * Workspace select on it. The hint is sent only when the file is valid and its deployment is the one being signed in
+ * to; a missing or invalid file, or a different deployment, sends none.
+ */
+export async function signInHint(cwd: string, deployment: string | undefined): Promise<string | undefined> {
+  const { DEFAULT_DEPLOYMENT, parseDeployment } = await import("./sign-in.mjs");
+  const target = parseDeployment(deployment ?? DEFAULT_DEPLOYMENT);
+  if (target === null) return undefined;
+  const { findProjectFile, originOf } = await import("./repository.mjs");
+  const found = await findProjectFile(cwd);
+  if (found.kind !== "file") return undefined;
+  const { parseProjectFile } = await import("./project-file.mjs");
+  const check = parseProjectFile(found.text);
+  if (!check.ok) return undefined;
+  const file = parseDeployment(originOf(check.file.deployment) ?? check.file.deployment);
+  return file !== null && file === target ? check.file.workspaceId : undefined;
 }
 
 /** `main`, with an error that escapes every command printed as C-62 and logged by its code only (A13). */

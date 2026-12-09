@@ -225,6 +225,11 @@ export function C14(deployment: Value): string {
   return `This repository uses a Precedent workspace at ${clean(deployment)} that this computer is not signed in to. Run precedent sign-in --deployment ${clean(deployment)} and choose that workspace.`;
 }
 
+/** C-14 when the person just signed in to another workspace (GH-1049). */
+export function C14_OTHER(workspace: Value, deployment: Value): string {
+  return `You signed in to ${clean(workspace)}, but this repository uses another workspace at ${clean(deployment)}. Run precedent sign-in --deployment ${clean(deployment)} and choose that workspace.`;
+}
+
 /** C-15 for a file that is not valid; `path` is written as index-format.mts writes paths, for example `paths[3].glob`. */
 export function C15(path: Value): string {
   return `This repository's .precedent.json is not valid at ${clean(path)}. Ask your assistant to set up Precedent for this repository again.`;
@@ -503,14 +508,19 @@ export function C26(file: Value): string {
   return `${clean(file)} also has Precedent's older reminder, which sends each prompt to Precedent. It was left as it is. Remove it with the enable-reminders skill so both do not run.`;
 }
 
-/** C-35a: printed once, before the first question of a run. The OpenCode form names the plugin file instead of settings. */
-export function C35A(assistant: Value): string {
+/** C-35a: printed once, before the first question of a run. Project scope names the repository file it will write. */
+export function C35A(assistant: Value, scope: Value, file: Value): string {
   const opencode = String(assistant) === "opencode";
-  const where = opencode
-    ? `Precedent adds it to OpenCode's own plugin file, so it runs in every repository on this computer, for you
+  const userScope = String(scope) !== "project";
+  const where = userScope
+    ? opencode
+      ? `Precedent adds it to OpenCode's own plugin file, so it runs in every repository on this computer, for you
 only. Remove it with precedent hooks off.`
-    : `They are added to your own settings, so they run in every repository on this computer, for you
-only. Remove them with precedent hooks off.`;
+      : `They are added to your own settings, so they run in every repository on this computer, for you
+only. Remove them with precedent hooks off.`
+    : opencode
+      ? `Precedent adds it to ${clean(file)}, a plugin file in this repository, so it runs only here. Remove it with precedent hooks off.`
+      : `They are added to ${clean(file)}, so they run only in this repository. Remove them with precedent hooks off.`;
   // GH-1007: OpenCode has only the prompt moment, so its paragraph names only that (GH-1003 decision 11).
   const moments = opencode
     ? `Hooks run precedent on this computer when you send a prompt. Each time they search your local
@@ -543,6 +553,19 @@ export function C66(assistant: Value, file: Value): string {
 
 /** C-36: after C-66, for Codex only. */
 export const C36 = "Codex runs a new hook only after you review it: open Codex and run /hooks.";
+
+/**
+ * C-108 (GH-1049): printed after C-35a and before the question, when `hooks on` will write a project file and the
+ * user settings file still holds Precedent's handlers. Saying yes removes them from the user file too.
+ */
+export function C108(assistant: Value, file: Value): string {
+  return `Precedent's hooks for ${clean(assistant)} are also in ${clean(file)}. Saying yes removes them from there, so they do not run twice.`;
+}
+
+/** C-110 (GH-1049): after C-66, when a written project hook file is not covered by `.gitignore`. */
+export function C110(file: Value): string {
+  return `${clean(file)} holds paths on this computer. Keep it out of commits, for example by adding it to .gitignore.`;
+}
 
 export const C37 = "Turning on hooks needs your answer in a terminal. Run precedent hooks on yourself. Nothing was changed.";
 
@@ -787,6 +810,14 @@ export function C104_REPOSITORY(root: Value): string {
 }
 export const C104_HOOKS = "Hooks are offered afterwards.";
 
+/**
+ * C-109 (GH-1049): a line in the plan, directly after the assistant it belongs to, when a scope or root change moves
+ * that assistant's hooks out of the file an earlier installation recorded.
+ */
+export function C109(assistant: Value, file: Value): string {
+  return `${clean(assistant)}: moves its hooks out of ${clean(file)}. Run precedent hooks on to add them in the new place.`;
+}
+
 /** C-105: the one confirmation, and the replacement line the non-interactive run prints as progress. */
 export const C105_QUESTION = "Install now?";
 export function C105_REPLACING(endpoint: Value): string {
@@ -953,7 +984,8 @@ export const HELP_HOOKS = `Usage: precedent hooks on [--assistant <name>]
        precedent hooks off [--assistant <name>]
 
 On asks before adding Precedent's hooks to each assistant it finds: Claude Code, Codex and OpenCode.
-Off removes only Precedent's hooks and names each file it changed. For OpenCode the hook is a plugin,
-and hooks on or off needs an installation record setup wrote.
+They go where setup installed the assistant: your own settings with your account, or this
+repository's own hook file. Off removes only Precedent's hooks and names each file it changed. For
+OpenCode the hook is a plugin, and hooks on or off needs an installation record setup wrote.
 
   --assistant <name>   claude-code, codex or opencode`;

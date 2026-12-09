@@ -24,6 +24,9 @@ export const DEFAULT_DEPLOYMENT = "https://precedent.biz";
 /** The scope sign-in asks for and accepts. Exported for the index evaluation's placeholder profile (GH-857). */
 export const SCOPE = "decisions:read";
 
+/** GH-1049: a workspace hint reaches the approval page only as a UUID; anything else is dropped. */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export type SignInOptions = {
   /** The --deployment value; https://precedent.biz when absent. */
   deployment?: string;
@@ -41,6 +44,10 @@ export type SignInOptions = {
   lockWaitMs?: number;
   /** Passed to the first sync (GH-860 settled detail 26); tests use it to take FTS5 away. */
   sync?: Pick<SyncOptions, "fts5" | "nodeVersion">;
+  /** GH-1049: the workspace the repository uses, so the approval page starts on it. Ignored unless it is a UUID. */
+  workspaceHint?: string;
+  /** Called once the profile is stored, with the workspace the person approved (GH-1049). */
+  onSignedIn?: (workspace: { id: string; name: string }) => void;
 };
 
 /** The deployment's origin, or null when the address is not https, or http on loopback, or has more than an origin (settled detail 21). */
@@ -238,7 +245,11 @@ async function run(o: SignInOptions, log: CommandLog, now: () => Date, platform:
 
     // 6 and 7. The consent page in the browser.
     const authorize = new URL(metadata.authorizationEndpoint);
-    for (const [k, v] of Object.entries({ client_id: clientId, redirect_uri: redirectUri, response_type: "code", code_challenge: challenge, code_challenge_method: "S256", state, scope: SCOPE })) authorize.searchParams.set(k, v);
+    const params: Record<string, string> = { client_id: clientId, redirect_uri: redirectUri, response_type: "code", code_challenge: challenge, code_challenge_method: "S256", state, scope: SCOPE };
+    // GH-1049: the approval page starts its Workspace select on the repository's workspace. A hint that is not a UUID
+    // is dropped, so nothing else can reach the page through it.
+    if (o.workspaceHint && UUID.test(o.workspaceHint)) params.workspace_hint = o.workspaceHint;
+    for (const [k, v] of Object.entries(params)) authorize.searchParams.set(k, v);
     const url = authorize.toString();
     const waiting = listener.wait(o.timeoutMs ?? SIGN_IN_TIMEOUT_MS);
     err(C1(deploymentHost(origin), url));
@@ -352,6 +363,9 @@ async function run(o: SignInOptions, log: CommandLog, now: () => Date, platform:
       }
 
       stored = true;
+      // GH-1049: the workspace the person approved, before the first sync, so setup can say which one when the
+      // repository uses another.
+      o.onSignedIn?.({ id: workspace.id.toLowerCase(), name: workspace.name });
       await respond(200, C3(workspace.name));
 
       // GH-860 settled detail 26: the first sync, as `sync --full` runs it for one profile. Its stdout is discarded

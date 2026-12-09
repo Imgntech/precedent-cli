@@ -128,6 +128,26 @@ export const serverPluginPath = (assistant: Assistant, env: Env, root: string, s
 export const hookPluginPath = (assistant: Assistant, env: Env, root: string, scope: Scope): string =>
   join(pluginRoot(assistant, env, root, scope), "precedent-hook.ts");
 
+/**
+ * The user settings file each assistant reads its hooks from (settled detail 41). Claude Code keeps its own
+ * `settings.json` under its config folder; Codex keeps `hooks.json`. OpenCode's hook is a plugin, not a settings
+ * file, so no caller reaches this for it.
+ */
+export function settingsPath(assistant: Assistant, env: Env): string {
+  return join(configFolder(assistant, env), assistant === "claude-code" ? "settings.json" : "hooks.json");
+}
+
+/**
+ * GH-1049: where an assistant's hooks go. User scope is the user settings file, exactly what `settingsPath` names
+ * today. Project scope is the repository file Claude Code reads for personal project settings, or Codex's own
+ * repository hooks file, so the hooks run only in that repository.
+ */
+export function hookSettingsPath(assistant: "claude-code" | "codex", env: Env, root: string, scope: Scope): string {
+  if (scope === "user") return settingsPath(assistant, env);
+  if (assistant === "claude-code") return join(root, ".claude", "settings.local.json");
+  return join(root, ".codex", "hooks.json");
+}
+
 /** The MCP server's URL for a deployment origin: `<origin>/mcp`. */
 export const mcpUrl = (deployment: string): string => `${deployment}/mcp`;
 
