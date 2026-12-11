@@ -30,6 +30,10 @@ export function credentialsPath(config: string): string {
   return join(config, "credentials.json");
 }
 
+export function cliSettingsPath(config: string): string {
+  return join(config, "settings.json");
+}
+
 export function credentialsLockPath(config: string): string {
   return join(config, "credentials.lock");
 }

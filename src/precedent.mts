@@ -18,9 +18,9 @@ import { basename } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { HOOK_DEADLINE_MS } from "./limits.mjs";
+import { HOOK_DEADLINE_MS, PROMPT_HOOK_DEADLINE_MS } from "./limits.mjs";
 import { SHIM_MARKER, type Env } from "./paths.mjs";
-import { colourOn, line } from "./style.mjs";
+import { colourOn, labelLine, line } from "./style.mjs";
 import type { Output } from "./terminal.mjs";
 
 /**
@@ -36,10 +36,10 @@ export const CLI_VERSION = (JSON.parse(readFileSync(new URL("../package.json", i
  */
 export type MainIo = { env: Env; stdout: Output; stderr: Output; nodeVersion?: string; cwd?: string; stdin?: NodeJS.ReadableStream | string };
 
-type Command = "sign-in" | "sign-out" | "status" | "sync" | "search" | "show" | "setup" | "upgrade" | "uninstall" | "hooks on" | "hooks off";
+type Command = "sign-in" | "sign-out" | "status" | "sync" | "search" | "show" | "check" | "setup" | "upgrade" | "uninstall" | "hooks on" | "hooks off" | "prompt-search";
 const COMMANDS: Record<string, Command> = {
-  "sign-in": "sign-in", login: "sign-in", "sign-out": "sign-out", logout: "sign-out", status: "status", sync: "sync", search: "search", show: "show", setup: "setup",
-  upgrade: "upgrade", uninstall: "uninstall",
+  "sign-in": "sign-in", login: "sign-in", "sign-out": "sign-out", logout: "sign-out", status: "status", sync: "sync", search: "search", show: "show", check: "check", setup: "setup",
+  upgrade: "upgrade", uninstall: "uninstall", "prompt-search": "prompt-search",
 };
 /** `strings` is a repeatable string option (GH-1002): every occurrence is kept, in order. */
 type OptionType = "string" | "boolean" | "strings";
@@ -50,14 +50,16 @@ const OPTIONS: Record<Command, Record<string, OptionType>> = {
   sync: { full: "boolean" },
   search: { all: "boolean", json: "boolean" },
   show: { json: "boolean" },
+  check: { staged: "boolean", base: "string", json: "boolean" },
   setup: { assistant: "strings", scope: "string", deployment: "string", "no-hooks": "boolean", yes: "boolean", json: "boolean" },
   upgrade: { deployment: "string", yes: "boolean", json: "boolean", cli: "boolean" },
   uninstall: { yes: "boolean", json: "boolean" },
   "hooks on": { assistant: "string" },
   "hooks off": { assistant: "string" },
+  "prompt-search": {},
 };
-/** The commands whose words are not options: `search <words>` and `show <ref>`. */
-const TAKES_WORDS: readonly Command[] = ["search", "show"];
+/** The commands whose words are not options: `search <words>`, `show <ref>` and `prompt-search [on|off]`. */
+const TAKES_WORDS: readonly Command[] = ["search", "show", "prompt-search"];
 
 /** Node 22.13 or later: the first release with everything the CLI uses unflagged (settled detail 16). */
 function nodeSupported(version: string): boolean {
@@ -68,11 +70,12 @@ function nodeSupported(version: string): boolean {
 type Parsed = { help: boolean; bad?: string; values: Record<string, string | boolean | string[]>; words: string[] };
 
 /** Reads a command's options. The first unknown option, stray word or option without a value is reported (settled detail 29). */
-function parseOptions(args: string[], spec: Record<string, OptionType>, takesWords = false): Parsed {
+function parseOptions(args: string[], spec: Record<string, OptionType>, takesWords = false, allowDashValue: readonly string[] = []): Parsed {
   const options = Object.fromEntries([["help", { type: "boolean" as const, short: "h" }], ...Object.entries(spec).map(([name, type]) => [name, type === "strings" ? { type: "string" as const, multiple: true } : { type }])]);
   const { tokens } = parseArgs({ args, options, strict: false, allowPositionals: true, tokens: true });
   const parsed: Parsed = { help: false, values: {}, words: [] };
   const refuse = (word: string) => { parsed.bad ??= word; };
+  const knownFlag = (v: string) => v === "-h" || v === "--help" || (v.startsWith("--") && Object.hasOwn(spec, v.slice(2).split("=")[0]));
   for (const t of tokens) {
     if (t.kind === "option-terminator") continue;
     if (t.kind === "positional") {
@@ -89,7 +92,10 @@ function parseOptions(args: string[], spec: Record<string, OptionType>, takesWor
       continue;
     }
     // `--deployment` at the end, `--deployment=` and `--deployment --json` all lack a value.
-    if (!t.value || (!t.inlineValue && t.value.startsWith("-"))) { refuse(t.rawName); continue; }
+    // For options in `allowDashValue` (such as `check --base`), an unknown dash-prefixed token like `-flag` is passed
+    // through so the command can print its own ref-validation error (GH-1085 AC 5).
+    const dashRefused = !t.inlineValue && t.value?.startsWith("-") && (!allowDashValue.includes(t.name) || knownFlag(t.value));
+    if (!t.value || dashRefused) { refuse(t.rawName); continue; }
     if (type === "strings") {
       // GH-1002: a repeatable option keeps every value, in the order it was given.
       parsed.values[t.name] = [...((parsed.values[t.name] as string[] | undefined) ?? []), t.value];
@@ -118,8 +124,9 @@ export async function main(argv: string[], io: MainIo): Promise<number> {
     return hooksRun({ args: rest.slice(1), stdin: io.stdin ?? process.stdin, env: io.env, stdout: io.stdout, cliVersion: CLI_VERSION });
   }
   const helpFor: Record<Command, string> = {
-    "sign-in": copy.HELP_SIGN_IN, "sign-out": copy.HELP_SIGN_OUT, status: copy.HELP_STATUS, sync: copy.HELP_SYNC, search: copy.HELP_SEARCH, show: copy.HELP_SHOW,
+    "sign-in": copy.HELP_SIGN_IN, "sign-out": copy.HELP_SIGN_OUT, status: copy.HELP_STATUS, sync: copy.HELP_SYNC, search: copy.HELP_SEARCH, show: copy.HELP_SHOW, check: copy.HELP_CHECK,
     setup: copy.HELP_SETUP, upgrade: copy.HELP_UPGRADE, uninstall: copy.HELP_UNINSTALL, "hooks on": copy.HELP_HOOKS, "hooks off": copy.HELP_HOOKS,
+    "prompt-search": copy.HELP_PROMPT_SEARCH,
   };
   if (word === undefined || word === "--help" || word === "-h" || (word === "help" && rest.length === 0)) {
     print(io.stdout, copy.HELP);
@@ -152,7 +159,12 @@ export async function main(argv: string[], io: MainIo): Promise<number> {
     print(io.stdout, helpFor[command]);
     return 0;
   }
-  const parsed = parseOptions(command.startsWith("hooks ") ? rest.slice(1) : rest, OPTIONS[command], TAKES_WORDS.includes(command));
+  const parsed = parseOptions(
+    command.startsWith("hooks ") ? rest.slice(1) : rest,
+    OPTIONS[command],
+    TAKES_WORDS.includes(command),
+    command === "check" ? ["base"] : [],
+  );
   if (parsed.help) {
     print(io.stdout, helpFor[command]);
     return 0;
@@ -218,6 +230,35 @@ export async function main(argv: string[], io: MainIo): Promise<number> {
     const { show } = await import("./search.mjs");
     return show({ ...common, words: parsed.words, json: parsed.values.json === true, cwd });
   }
+  if (command === "check") {
+    const { check } = await import("./check.mjs");
+    return check({
+      ...common,
+      staged: parsed.values.staged === true,
+      base: parsed.values.base as string | undefined,
+      json: parsed.values.json === true,
+      cwd,
+    });
+  }
+  if (command === "prompt-search") {
+    const { configDir } = await import("./paths.mjs");
+    const { promptSearchStatusLine, readCliSettings, writePromptSearch } = await import("./settings.mjs");
+    const config = configDir(io.env);
+    const outOn = colourOn(io.stdout, io.env);
+    if (parsed.words.length === 0) {
+      const current = await readCliSettings(config);
+      io.stdout.write(`${labelLine(promptSearchStatusLine(current, config), false, outOn)}\n`);
+      return 0;
+    }
+    if (parsed.words.length === 1 && (parsed.words[0] === "on" || parsed.words[0] === "off")) {
+      const value = parsed.words[0];
+      await writePromptSearch(config, value);
+      io.stdout.write(`${line("outcome", value === "on" ? copy.C_PROMPT_SEARCH_SET_ON : copy.C_PROMPT_SEARCH_SET_OFF, outOn)}\n`);
+      return 0;
+    }
+    print(io.stderr, copy.HELP_PROMPT_SEARCH);
+    return 2;
+  }
   const { status } = await import("./status.mjs");
   return status({ ...common, json: parsed.values.json === true, verify: parsed.values.verify === true, nodeVersion, cwd });
 }
@@ -266,11 +307,22 @@ export async function runCli(argv: string[], io: MainIo): Promise<number> {
 }
 
 /**
- * The entry for `hooks run` (A10.1, settled details 24, 37 and 38). The timer is set here, never in `main` or
- * `hooksRun`, so a test that calls them in-process cannot be ended by it. At HOOK_DEADLINE_MS it writes a `deadline`
- * line with a synchronous append and exits 0. It is cleared as soon as the output has been handed to stdout, and when
- * hooksRun returns; the process then ends by returning, so the JSON is never cut short. Nothing reaches stderr, and
- * even a failed import ends with exit 0 and an `error` line.
+ * GH-990: the outer entry timer delay for `hooks run`. Returns PROMPT_HOOK_DEADLINE_MS (1,500 ms) when the first
+ * moment word is `prompt`, otherwise HOOK_DEADLINE_MS (1,000 ms). For a malformed argument list, `readHookArgs` ends
+ * the run with `usage` within milliseconds.
+ */
+export function entryDeadlineMs(args: string[]): number {
+  const moment = args.find((a) => a === "session" || a === "prompt" || a === "file");
+  return moment === "prompt" ? PROMPT_HOOK_DEADLINE_MS : HOOK_DEADLINE_MS;
+}
+
+/**
+ * The entry for `hooks run` (A10.1, settled details 24, 37 and 38; GH-990 raises the prompt moment to
+ * PROMPT_HOOK_DEADLINE_MS). The timer is set here, never in `main` or `hooksRun`, so a test that calls them in-process
+ * cannot be ended by it. At the deadline it writes a `deadline` line with a synchronous append and exits 0. It is
+ * cleared as soon as the output has been handed to stdout, and when hooksRun returns; the process then ends by
+ * returning, so the JSON is never cut short. Nothing reaches stderr, and even a failed import ends with exit 0 and an
+ * `error` line.
  */
 async function hookEntry(args: string[]): Promise<void> {
   const started = performance.now();
@@ -278,7 +330,7 @@ async function hookEntry(args: string[]): Promise<void> {
   const timer = setTimeout(() => {
     writeDeadline?.();
     process.exit(0);
-  }, HOOK_DEADLINE_MS);
+  }, entryDeadlineMs(args));
   timer.unref();
   process.exitCode = 0;
   let log: typeof import("./log.mjs") | null = null;

@@ -10,6 +10,9 @@ import { LOG_MAX_BYTES } from "./limits.mjs";
 import { logPath, type Env } from "./paths.mjs";
 import type { Output } from "./terminal.mjs";
 
+/** GH-990 / GH-991: the server search outcome logged on every prompt hook run that got past the profile check. */
+export type PromptServer = "ok" | "late" | "failed" | "refused" | "rate_limited" | "unavailable" | "skipped_late" | "skipped_token" | "skipped_none" | "skipped_off";
+
 export type LogLine = {
   t: string;
   cmd: string;
@@ -38,6 +41,20 @@ export type LogLine = {
    * hints, 0 when none or no search ran (GH-916 settled detail 12). A count only: never a hint, word or ref.
    */
   hintOnly?: number;
+  /**
+   * `hooks run` on a session or prompt line that wrote a usage line (GH-1071): the Rules for every file this run
+   * printed, and how many of them the session still waits for. Counts only: never a Rule's ref, title or text.
+   */
+  rules?: number;
+  rulesWaiting?: number;
+  /** GH-990: server search outcome and counts on a prompt hook run. Counts and scores only: never prompt text or refs. */
+  server?: PromptServer;
+  serverMs?: number;
+  serverRows?: number;
+  semanticShown?: number;
+  semanticMissing?: number;
+  topSimilarity?: number;
+  serverUnavailable?: string;
   /**
    * `sync`, on `synced` and `unchanged` lines (GH-912 settled details 16, 27 and 34): true when the copy was synced by
    * changes or a POST answered 304, false for every full download. The three counts are on a delta's `synced` line only.

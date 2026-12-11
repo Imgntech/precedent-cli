@@ -8,12 +8,12 @@
 import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { delimiter, join } from "node:path";
-import { CLAUDE_CODE, CODEX, OPENCODE } from "./copy.mjs";
+import { ANTIGRAVITY, CLAUDE_CODE, CODEX, OPENCODE } from "./copy.mjs";
 import { homeDir, type Env } from "./paths.mjs";
 
-export type Assistant = "claude-code" | "codex" | "opencode";
-export const ASSISTANTS: readonly Assistant[] = ["claude-code", "codex", "opencode"];
-export const ASSISTANT_NAME: Record<Assistant, string> = { "claude-code": CLAUDE_CODE, codex: CODEX, opencode: OPENCODE };
+export type Assistant = "claude-code" | "codex" | "opencode" | "antigravity";
+export const ASSISTANTS: readonly Assistant[] = ["claude-code", "codex", "opencode", "antigravity"];
+export const ASSISTANT_NAME: Record<Assistant, string> = { "claude-code": CLAUDE_CODE, codex: CODEX, opencode: OPENCODE, antigravity: ANTIGRAVITY };
 
 /** The MCP server name, always `precedent` (GH-1002). */
 export const SERVER_NAME = "precedent";
@@ -25,17 +25,21 @@ export const isAssistant = (value: string): value is Assistant => (ASSISTANTS as
 export const isScope = (value: string): value is Scope => value === "user" || value === "project";
 
 /**
- * A11.1: `$CLAUDE_CONFIG_DIR` or `~/.claude`, `$CODEX_HOME` or `~/.codex`, and (GH-1003) `$OPENCODE_CONFIG_DIR`,
- * `$XDG_CONFIG_HOME/opencode`, or `~/.config/opencode`, the last on every platform including Windows.
+ * A11.1: `$CLAUDE_CONFIG_DIR` or `~/.claude`, `$CODEX_HOME` or `~/.codex`, (GH-1003) `$OPENCODE_CONFIG_DIR`,
+ * `$XDG_CONFIG_HOME/opencode`, or `~/.config/opencode`, and (GH-1087) `~/.gemini/config` for Antigravity.
  */
 export function configFolder(assistant: Assistant, env: Env): string {
   if (assistant === "claude-code") return env.CLAUDE_CONFIG_DIR || join(homeDir(env), ".claude");
   if (assistant === "codex") return env.CODEX_HOME || join(homeDir(env), ".codex");
+  if (assistant === "antigravity") return join(homeDir(env), ".gemini", "config");
   return env.OPENCODE_CONFIG_DIR || join(env.XDG_CONFIG_HOME || join(homeDir(env), ".config"), "opencode");
 }
 
-/** The command name each assistant is found by on PATH (GH-1002). OpenCode needs no command, but detection still offers it. */
-export const BINARY: Record<Assistant, string> = { "claude-code": "claude", codex: "codex", opencode: "opencode" };
+/** The command name each assistant is found by on PATH (GH-1002). OpenCode and Antigravity need no command, but detection still offers them. */
+export const BINARY: Record<Assistant, string> = { "claude-code": "claude", codex: "codex", opencode: "opencode", antigravity: "agy" };
+
+/** Whether setup/upgrade/uninstall must find and run the assistant's own CLI binary. */
+export const needsBinary = (assistant: Assistant): boolean => assistant === "claude-code" || assistant === "codex";
 
 const isDirectory = (path: string) => stat(path).then((s) => s.isDirectory(), () => false);
 const isFile = (path: string) => stat(path).then((s) => s.isFile(), () => false);
@@ -107,6 +111,7 @@ export function opencodeSkillPaths(env: Env, root: string, scope: Scope): { path
 export function skillRoot(assistant: Assistant, env: Env, root: string, scope: Scope): string {
   if (assistant === "claude-code") return scope === "user" ? configFolder(assistant, env) : join(root, ".claude");
   if (assistant === "codex") return scope === "user" ? join(homeDir(env), ".agents") : join(root, ".agents");
+  if (assistant === "antigravity") return scope === "user" ? configFolder(assistant, env) : join(root, ".agents");
   return scope === "user" ? configFolder(assistant, env) : join(root, ".opencode");
 }
 
@@ -138,14 +143,19 @@ export function settingsPath(assistant: Assistant, env: Env): string {
 }
 
 /**
- * GH-1049: where an assistant's hooks go. User scope is the user settings file, exactly what `settingsPath` names
- * today. Project scope is the repository file Claude Code reads for personal project settings, or Codex's own
- * repository hooks file, so the hooks run only in that repository.
+ * GH-1049 / GH-1087: where an assistant's hooks go. User scope is the user settings file (`settingsPath`). Project
+ * scope is `.claude/settings.local.json`, `.codex/hooks.json`, or `.agents/hooks.json` for Antigravity.
  */
-export function hookSettingsPath(assistant: "claude-code" | "codex", env: Env, root: string, scope: Scope): string {
+export function hookSettingsPath(assistant: "claude-code" | "codex" | "antigravity", env: Env, root: string, scope: Scope): string {
   if (scope === "user") return settingsPath(assistant, env);
   if (assistant === "claude-code") return join(root, ".claude", "settings.local.json");
+  if (assistant === "antigravity") return join(root, ".agents", "hooks.json");
   return join(root, ".codex", "hooks.json");
+}
+
+/** GH-1087: Antigravity's MCP configuration file (`~/.gemini/config/mcp_config.json` or `<root>/.agents/mcp_config.json`). */
+export function mcpConfigPath(assistant: "antigravity", env: Env, root: string, scope: Scope): string {
+  return scope === "user" ? join(configFolder(assistant, env), "mcp_config.json") : join(root, ".agents", "mcp_config.json");
 }
 
 /** The MCP server's URL for a deployment origin: `<origin>/mcp`. */

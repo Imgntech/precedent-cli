@@ -5,17 +5,23 @@ export type Limits = { readonly [K in keyof typeof Self]: number };
 
 // Every cap, floor, interval and timeout the CLI uses (A8.6, plus the GH-859 and GH-860 timeouts and lock intervals,
 // the GH-855 file limits, the GH-911 spelling limits, GH-912's full download interval, GH-916's search hints weight
-// and floors, and GH-989's refresh-before-sync window).
+// and floors, GH-989's refresh-before-sync window, GH-990's prompt search limits, GH-1082's file path matches,
+// GH-1083's inline match detail and raised prompt/file caps, and GH-1085's `precedent check` limits).
 // Nothing else.
 
-export const SESSION_MAX_CHARS = 4000;
-export const PROMPT_MAX_CHARS = 1500;
-export const FILE_MAX_CHARS = 1000;
+export const SESSION_MAX_CHARS = 9500;        // Claude Code and OpenCode: under Claude Code's 10,000-character hook cap (GH-1071)
+export const SESSION_MAX_CHARS_CODEX = 8000;  // Codex: under its default limit of about 2,500 tokens (GH-1071)
+export const USAGE_RESERVE_CHARS = 200;       // kept free for "\n\n" and the usage line (GH-1071)
+export const PROMPT_MAX_CHARS = 2400;         // GH-1083: room for inline summary/rationale on prompt matches
+export const FILE_MAX_CHARS = 1800;           // GH-1083: room for folder Rules and inline path-match details
+export const MATCH_DETAIL_MAX_CHARS = 180;    // GH-1083: max inline detail length per matched decision
 export const PROMPT_MAX_MATCHES = 3;
+export const FILE_PATH_MAX_MATCHES = 3;        // GH-1082: local path-token matches per file event
 export const PROMPT_MAX_NAMED = 5;
 export const PROMPT_MAX_SHOWN_REFS = 5;
 export const PROMPT_REF_LIMIT = 20;          // parity: src/lib/agent-warnings.ts PROMPT_REF_LIMIT
 export const QUERY_MAX_CHARS = 4000;
+export const PROMPT_QUERY_MAX_CHARS = 4000;    // parity: src/lib/schemas.ts CLI_SEARCH_QUERY_MAX_CHARS (GH-988)
 export const QUERY_MAX_TERMS = 32;
 export const CANDIDATES = 50;
 export const FLOOR_MIN_TERMS = 2;
@@ -25,12 +31,23 @@ export const HINTS_WEIGHT = 0.5;             // bm25 weight of hint_terms, below
 export const FLOOR_HINT_ONLY_MIN_TERMS = 3;  // a match on hints alone covers at least this many eligible terms
 export const FLOOR_HINTS_COMMON_SHARE = 0.1; // a term in the hints of more than this share of in-scope rows does not count through hints
 export const SEARCH_MAX_RESULTS = 10;        // terminal search
+export const CHECK_MAX_MATCHES = 10;         // GH-1085: path-token matches printed by `precedent check`
+export const CHECK_MAX_FILES = 200;          // GH-1085: changed git files inspected by `precedent check`
 export const TYPO_MIN_LENGTH = 5;            // shorter words are never corrected (GH-911)
 export const TYPO_TWO_EDIT_MIN_LENGTH = 9;   // from this length, two edits are allowed
 export const TYPO_MAX_CORRECTIONS = 3;       // per query; 0 turns correction off (scorer)
 export const HOOK_WARNING_LIMIT = 10;        // parity: src/lib/agent-warnings.ts HOOK_WARNING_LIMIT
 export const EXPIRING_WARNING_DAYS = 14;     // parity: src/lib/agent-warnings.ts EXPIRING_WARNING_DAYS
 export const HOOK_DEADLINE_MS = 1000;
+export const PROMPT_HOOK_DEADLINE_MS = 1500;
+export const PROMPT_SEARCH_DEADLINE_MS = 1250;
+export const PROMPT_SEARCH_MIN_BUDGET_MS = 100;
+export const PROMPT_SEARCH_TOKEN_MARGIN_MS = 30_000;
+export const PROMPT_SEARCH_MIN_TERMS = 2;      // GH-1094: short ASCII prompts below this term count skip server search
+export const PROMPT_SEARCH_SHORT_MAX_CHARS = 24;
+export const PROMPT_SEARCH_KEYWORD_BOOST = 0.1; // GH-1094: boost added to cosine for top own-text keyword match
+export const PROMPT_SEARCH_KEYWORD_DECAY = 0.5; // GH-1094: boost / (1 + rank * decay)
+export const PROMPT_SEARCH_DROP = 0.15;        // GH-1094: max score drop below the top fused candidate
 export const HOOK_TIMEOUT_S = 2;             // written into hook entries
 export const SYNC_INTERVAL_MS = 600_000;
 export const FULL_SYNC_INTERVAL_MS = 604_800_000; // a copy last downloaded in full longer ago than this (7 days) is downloaded in full again (GH-912)

@@ -108,3 +108,39 @@ export function indexTerms(text: string): string[] {
 export function queryTerms(text: string, maxTerms: number = QUERY_MAX_TERMS): string[] {
   return [...new Set(tokens(text.slice(0, QUERY_MAX_CHARS)))].slice(0, maxTerms);
 }
+
+/** GH-1082: structural directory names and file extensions dropped when turning file paths into search terms. */
+export const PATH_NOISE_WORDS: ReadonlySet<string> = new Set([
+  "src", "lib", "app", "pkg", "packages", "dist", "build", "out",
+  "test", "tests", "spec", "specs", "e2e",
+  "index", "main", "mod", "util", "utils", "helper", "helpers",
+  "common", "shared", "types", "type", "page", "route", "layout", "components",
+  "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs",
+  "json", "md", "mdx", "yml", "yaml", "toml", "css", "scss", "html", "sql",
+  "py", "go", "rs", "rb", "java", "kt", "swift", "sh",
+]);
+
+/**
+ * GH-1082: turns repository-relative file paths into a local search query. Splits camelCase/PascalCase boundaries,
+ * strips noise words, stop words, single-character segments and digits-only segments, deduplicates in order of first
+ * appearance, and caps at QUERY_MAX_TERMS. Returns "" when no meaningful tokens remain.
+ */
+export function pathSearchText(relPaths: readonly string[]): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of relPaths) {
+    const split = raw
+      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+      .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+      .normalize("NFKD")
+      .replace(/\p{M}/gu, "")
+      .toLowerCase();
+    for (const tok of split.split(/[^a-z0-9]+/)) {
+      if (tok.length < 2 || /^[0-9]+$/.test(tok) || PATH_NOISE_WORDS.has(tok) || STOP.has(tok) || seen.has(tok)) continue;
+      seen.add(tok);
+      out.push(tok);
+      if (out.length >= QUERY_MAX_TERMS) return out.join(" ");
+    }
+  }
+  return out.join(" ");
+}

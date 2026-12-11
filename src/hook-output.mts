@@ -1,6 +1,6 @@
 // The text the three hook moments add to an assistant's context (A10.4 to A10.7), as pure functions over what the
 // caller read: no file, clock or database here. Every cap counts UTF-16 code units of the final text.
-import { C24_FOR, C42, C42_MORE, C43, C44, C45, C46, C46_HIDDEN, C47, C48, C49, C50, C52, C53, C54, C56, C57, C58, C65, C65_RULE, THIS_FOLDER, TYPE_NAME } from "./copy.mjs";
+import { C24_FOR, C42, C42_MORE, C43, C44, C45, C46, C46_HIDDEN, C47, C48, C49, C50, C52, C53, C54, C56, C57, C58, C65, C65_DETAIL, C65_RULE, C114, THIS_FOLDER, TYPE_NAME, clean } from "./copy.mjs";
 import { dateInWords } from "./dates.mjs";
 import { HEADER_MAX_FOLDERS } from "./limits.mjs";
 import type { LocalWarning } from "./warnings.mjs";
@@ -12,13 +12,36 @@ const PRINTABLE_GLOB = /^[A-Za-z0-9._/*?[\]{},!@+-]{1,80}$/;
 
 export const printableGlob = (glob: string) => (PRINTABLE_GLOB.test(glob) ? glob : THIS_FOLDER);
 
-/** A decision as a hook prints it. */
-export type Line = { ref: string; type: string; title: string };
+/** A decision as a hook prints it. `detail` is an optional inline summary/rationale for prompt and file matches (GH-1083). */
+export type Line = { ref: string; type: string; title: string; detail?: string | null };
+
+/**
+ * GH-1083: picks one concise inline detail for a matched decision (summary preferred, rationale fallback, skipping
+ * values that duplicate the title ignoring case and trailing periods), cut at a code-point boundary to at most `max`
+ * UTF-16 code units.
+ */
+export function detailOf(d: { title: string; summary: string | null; rationale: string | null }, max: number): string | null {
+  const norm = (s: string) => clean(s).trim().replace(/\.+$/, "").toLowerCase();
+  const titleNorm = norm(d.title);
+  const summary = d.summary ? clean(d.summary).trim() : "";
+  const rationale = d.rationale ? clean(d.rationale).trim() : "";
+  let candidate = "";
+  if (summary && norm(summary) !== titleNorm) candidate = summary;
+  else if (rationale && norm(rationale) !== titleNorm) candidate = rationale;
+  else return null;
+  if (candidate.length <= max) return candidate;
+  let cut = "";
+  for (const ch of candidate) {
+    if (cut.length + ch.length > max - 1) break;
+    cut += ch;
+  }
+  return `${cut.trimEnd()}…`;
+}
 
 /** C-65 under a Rules heading. */
 export const ruleLine = (d: Line) => C65_RULE(d.ref, d.title);
-/** C-65 everywhere else. */
-export const decisionLine = (d: Line) => C65(d.ref, TYPE_NAME(d.type), d.title);
+/** C-65 everywhere else, with an inline detail line when present (GH-1083). */
+export const decisionLine = (d: Line) => (d.detail ? C65_DETAIL(d.ref, TYPE_NAME(d.type), d.title, d.detail) : C65(d.ref, TYPE_NAME(d.type), d.title));
 
 /**
  * The bracket of C-42 and the folder parts of C-24: the Areas for all files (already in name order) joined with ", ",
@@ -171,10 +194,13 @@ export function promptPart(input: PromptPartInput): PromptPart {
 
 export type FileArea = { glob: string; areaName: string; unshown: Line[] };
 
-/** The file moment's text (A10.6): per new Area, C-57 and its Rules not shown, then C-58 when the cap cuts them. */
-export function fileText(areas: FileArea[], max: number): { text: string; shown: Line[] } {
+/** The file moment's text (A10.6; GH-1082 adds optional pathMatches after folder-Area sections). */
+export function fileText(areas: FileArea[], max: number, pathMatches: Line[] = []): { text: string; shown: Line[] } {
   const parts: Part[] = areas.map((a) => ({ head: C57(printableGlob(a.glob), a.areaName), lines: a.unshown.map(ruleLine), overflow: (k: number) => C58(k, a.areaName), hidden: 0 }));
+  if (pathMatches.length > 0) parts.push({ head: C114, lines: pathMatches.map(decisionLine), overflow: null, hidden: 0 });
   const fitted = fitParts(parts, { header: null, closing: null, sep: "\n", max });
   if (!fitted) return { text: "", shown: [] };
-  return { text: fitted.text, shown: areas.flatMap((a, i) => a.unshown.slice(0, fitted.counts[i])) };
+  const areaShown = areas.flatMap((a, i) => a.unshown.slice(0, fitted.counts[i]));
+  const pathShown = pathMatches.length > 0 ? pathMatches.slice(0, fitted.counts[areas.length]) : [];
+  return { text: fitted.text, shown: [...areaShown, ...pathShown] };
 }

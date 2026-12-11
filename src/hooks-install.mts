@@ -7,7 +7,7 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { link, lstat, mkdir, open, readFile, realpath, rename, rm, stat } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, win32 } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { ASSISTANTS, ASSISTANT_NAME, configFolder, foundAssistants, hookPluginPath, isAssistant, settingsPath, type Assistant, type Scope } from "./assistants.mjs";
 import {
@@ -100,17 +100,43 @@ const EVENTS: Record<Assistant, EventEntry[]> = {
   ],
   // GH-1003: OpenCode's hook is a plugin, not a JSON handler, so it has no events here; `hookStates` reports its own.
   opencode: [],
+  // GH-1087: Antigravity uses top-level named hooks with flat SessionStart and PreInvocation handler arrays.
+  antigravity: [
+    { event: "SessionStart", moment: "session" },
+    { event: "PreInvocation", moment: "prompt" },
+  ],
 };
-const EVENT_ORDER = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostCompact"];
+const EVENT_ORDER = ["SessionStart", "UserPromptSubmit", "PreInvocation", "PreToolUse", "PostCompact"];
 
 /** POSIX single quoting, as shellQuote in src/lib/agent-setup.ts: each `'` becomes `'\''`. */
 const posixQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
-/** One handler of A11.2. Claude Code's runs `node` directly with `args`, no shell; Codex's goes through the shell. */
-function handler(assistant: Assistant, moment: Moment, node: string, cli: string): Record<string, unknown> {
+/** A Windows absolute path (`C:\`, `C:/`, or UNC `\\server`). */
+const WINDOWS_ABS_PATH = /^(?:[A-Za-z]:[\\/]|\\\\)/;
+/** Characters refused in Windows `cmd /c` double-quoted Antigravity hook paths (shared by writer and recogniser). */
+const WINDOWS_UNSAFE_PATH = /["&|<>()^%`;\r\n]/;
+const isSafeWindowsPath = (p: string) => WINDOWS_ABS_PATH.test(p) && !WINDOWS_UNSAFE_PATH.test(p) && !p.endsWith("\\");
+const WINDOWS_ANTIGRAVITY_CMD = /^"([^"]+)" --disable-warning=ExperimentalWarning "([^"]+)" hooks run (session|prompt) --assistant antigravity$/;
+
+/** One handler of A11.2. Claude Code's runs `node` directly with `args`, no shell; Codex's and Antigravity's go through the shell. */
+function handler(assistant: Assistant, moment: Moment, node: string, cli: string, platform: NodeJS.Platform = process.platform): Record<string, unknown> {
   if (assistant === "claude-code") {
     // Ruling 4: statusMessage is the last key (settled detail 20).
     return { type: "command", command: node, args: ["--disable-warning=ExperimentalWarning", cli, "hooks", "run", moment, "--assistant", "claude-code"], timeout: HOOK_TIMEOUT_S, statusMessage: HOOK_STATUS_MESSAGE };
+  }
+  if (assistant === "antigravity") {
+    const rest = `hooks run ${moment} --assistant antigravity`;
+    if (platform === "win32") {
+      if (!isSafeWindowsPath(node) || !isSafeWindowsPath(cli)) {
+        throw new Error("unsafe_windows_hook_path");
+      }
+      return { type: "command", command: `"${node}" --disable-warning=ExperimentalWarning "${cli}" ${rest}`, timeout: HOOK_TIMEOUT_S };
+    }
+    return {
+      type: "command",
+      command: `${posixQuote(node)} --disable-warning=ExperimentalWarning ${posixQuote(cli)} ${rest}`,
+      timeout: HOOK_TIMEOUT_S,
+    };
   }
   const rest = `hooks run ${moment} --assistant codex`;
   return {
@@ -128,7 +154,25 @@ const isPlainObject = (v: unknown): v is Json => typeof v === "object" && v !== 
 const lastSegment = (path: string) => path.split(/[\\/]/).pop() ?? "";
 const MOMENTS: readonly Moment[] = ["session", "prompt", "file"];
 /** A POSIX absolute path, or a Windows one (`C:\` or `C:/`, or `\\server`). */
-const isAbsolutePath = (p: unknown): p is string => typeof p === "string" && /^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(p);
+const isAbsolutePath = (p: unknown): p is string => typeof p === "string" && (p.startsWith("/") || WINDOWS_ABS_PATH.test(p));
+
+/**
+ * Parses an Antigravity hook command into words: accepts either the exact Windows double-quoted shape `handler()`
+ * writes (validating both paths with `isSafeWindowsPath`, so writer and recogniser cannot diverge) or POSIX `shellWords`
+ * (POSIX absolute paths only, so Windows paths cannot bypass `isSafeWindowsPath`).
+ */
+function antigravityCommandWords(command: string): string[] | null {
+  if (/[\r\n]/.test(command)) return null;
+  const win = WINDOWS_ANTIGRAVITY_CMD.exec(command);
+  if (win && (WINDOWS_ABS_PATH.test(win[1]) || WINDOWS_ABS_PATH.test(win[2]))) {
+    const [, node, cli, moment] = win;
+    if (!isSafeWindowsPath(node) || !isSafeWindowsPath(cli)) return null;
+    return [node, "--disable-warning=ExperimentalWarning", cli, "hooks", "run", moment, "--assistant", "antigravity"];
+  }
+  const words = shellWords(command);
+  if (!words || !words[0]?.startsWith("/") || !words[2]?.startsWith("/")) return null;
+  return words;
+}
 
 /**
  * A11.3, as the round 2 ruling tightens it (the ticket's Security line): a handler is Precedent's only when its command
@@ -139,7 +183,17 @@ const isAbsolutePath = (p: unknown): p is string => typeof p === "string" && /^(
  * compared here: upToDate does that (settled detail 17).
  */
 export function isPrecedentHandler(assistant: Assistant, h: unknown): boolean {
-  if (!isPlainObject(h) || h.type !== "command") return false;
+  if (!isPlainObject(h)) return false;
+  if (assistant === "antigravity") {
+    if (h.type !== undefined && h.type !== "command") return false;
+    const words = typeof h.command === "string" ? antigravityCommandWords(h.command) : null;
+    if (!words) return false;
+    const [node, , cli] = words;
+    if (!isAbsolutePath(node) || !isAbsolutePath(cli) || lastSegment(cli) !== "precedent.mjs") return false;
+    const allowed: readonly Moment[] = ["session", "prompt"];
+    return allowed.some((m) => isDeepStrictEqual(words, [node, "--disable-warning=ExperimentalWarning", cli, "hooks", "run", m, "--assistant", "antigravity"]));
+  }
+  if (h.type !== "command") return false;
   let node: unknown;
   let cli: unknown;
   let actual: unknown;
@@ -162,11 +216,17 @@ export function isPrecedentHandler(assistant: Assistant, h: unknown): boolean {
 }
 
 /**
- * Settled details 18 and 41: a settings file is usable when it is a plain object whose `hooks`, if present, is a plain
- * object of lists of plain objects that each have a `hooks` list.
+ * Settled details 18 and 41: a settings file is usable when it is a plain object matching its assistant's schema.
+ * Antigravity uses top-level named hooks (`precedent: { SessionStart: [...], PreInvocation: [...] }`); Claude Code and
+ * Codex wrap groups under `hooks`.
  */
-function usable(v: unknown): v is Json {
+function usableFor(assistant: Assistant, v: unknown): v is Json {
   if (!isPlainObject(v)) return false;
+  if (assistant === "antigravity") {
+    if (!Object.hasOwn(v, "precedent")) return true;
+    if (!isPlainObject(v.precedent)) return false;
+    return Object.values(v.precedent).every((list) => Array.isArray(list));
+  }
   if (!Object.hasOwn(v, "hooks")) return true;
   if (!isPlainObject(v.hooks)) return false;
   return Object.values(v.hooks).every((groups) => Array.isArray(groups) && groups.every((g) => isPlainObject(g) && Array.isArray(g.hooks)));
@@ -178,9 +238,31 @@ const replaceKey = (v: Json, key: string, value: unknown): Json => Object.fromEn
 
 /**
  * Removes every Precedent handler (A11.4 step 2). Only a group or an event that this emptied is dropped, and the
- * `hooks` key only when this emptied it (settled details 33 and 41). Untouched content keeps its key order.
+ * `hooks` (or Antigravity `precedent`) key only when this emptied it (settled details 33 and 41). Untouched content keeps its key order.
  */
 function withoutPrecedent(assistant: Assistant, v: Json): { value: Json; removed: number } {
+  if (assistant === "antigravity") {
+    const entry = Object.hasOwn(v, "precedent") && isPlainObject(v.precedent) ? v.precedent : null;
+    if (!entry) return { value: v, removed: 0 };
+    let removed = 0;
+    const events: [string, unknown][] = [];
+    for (const [event, list] of Object.entries(entry)) {
+      if (!Array.isArray(list)) {
+        events.push([event, list]);
+        continue;
+      }
+      const kept = list.filter((h) => !isPrecedentHandler("antigravity", h));
+      if (kept.length === list.length) {
+        events.push([event, list]);
+        continue;
+      }
+      removed += list.length - kept.length;
+      if (kept.length > 0) events.push([event, kept]);
+    }
+    if (removed === 0) return { value: v, removed };
+    if (events.length === 0) return { value: Object.fromEntries(Object.entries(v).filter(([k]) => k !== "precedent")), removed };
+    return { value: replaceKey(v, "precedent", Object.fromEntries(events)), removed };
+  }
   let removed = 0;
   const events: [string, Group[]][] = [];
   for (const [event, groups] of Object.entries(hooksOf(v))) {
@@ -204,10 +286,22 @@ function withoutPrecedent(assistant: Assistant, v: Json): { value: Json; removed
 }
 
 /** A11.4 step 3: one group per event, appended to the event's list, or a new event at the end. */
-function withPrecedent(assistant: Assistant, v: Json, node: string, cli: string): Json {
+function withPrecedent(assistant: Assistant, v: Json, node: string, cli: string, platform: NodeJS.Platform = process.platform): Json {
+  if (assistant === "antigravity") {
+    const existing = Object.hasOwn(v, "precedent") && isPlainObject(v.precedent) ? v.precedent : {};
+    const events = Object.entries(existing).map(([k, x]): [string, unknown] => [k, x]);
+    for (const { event, moment } of EVENTS.antigravity) {
+      const entry = handler("antigravity", moment, node, cli, platform);
+      const at = events.findIndex(([e]) => e === event);
+      if (at >= 0 && Array.isArray(events[at][1])) events[at] = [event, [...(events[at][1] as unknown[]), entry]];
+      else events.push([event, [entry]]);
+    }
+    const next = Object.fromEntries(events);
+    return Object.hasOwn(v, "precedent") ? replaceKey(v, "precedent", next) : Object.fromEntries([...Object.entries(v), ["precedent", next]]);
+  }
   const events = Object.entries(hooksOf(v));
   for (const { event, moment, matcher } of EVENTS[assistant]) {
-    const group = { ...(matcher ? { matcher } : {}), hooks: [handler(assistant, moment, node, cli)] };
+    const group = { ...(matcher ? { matcher } : {}), hooks: [handler(assistant, moment, node, cli, platform)] };
     const at = events.findIndex(([e]) => e === event);
     if (at >= 0) events[at] = [event, [...events[at][1], group]];
     else events.push([event, [group]]);
@@ -224,6 +318,15 @@ type Found = { event: string; group: Group; handler: Json };
  */
 function precedentHandlers(assistant: Assistant, v: unknown): Found[] {
   const found: Found[] = [];
+  if (assistant === "antigravity") {
+    const entry = isPlainObject(v) && Object.hasOwn(v, "precedent") && isPlainObject(v.precedent) ? v.precedent : undefined;
+    if (!entry) return found;
+    for (const [event, list] of Object.entries(entry)) {
+      if (!Array.isArray(list)) continue;
+      for (const h of list) if (isPrecedentHandler("antigravity", h)) found.push({ event, group: { hooks: list }, handler: h as Json });
+    }
+    return found;
+  }
   const hooks = isPlainObject(v) ? v.hooks : undefined;
   if (!isPlainObject(hooks)) return found;
   for (const [event, groups] of Object.entries(hooks)) {
@@ -241,7 +344,7 @@ function precedentHandlers(assistant: Assistant, v: unknown): Found[] {
  * for value to the one hooks on would write, in a group with A11.2's matcher (none where it gives none), and there is
  * no other Precedent handler anywhere. Formatting and where the groups sit do not matter.
  */
-function upToDate(assistant: Assistant, v: Json, node: string, cli: string): boolean {
+function upToDate(assistant: Assistant, v: Json, node: string, cli: string, platform: NodeJS.Platform = process.platform): boolean {
   const found = precedentHandlers(assistant, v);
   const wanted = EVENTS[assistant];
   if (found.length !== wanted.length) return false;
@@ -249,8 +352,9 @@ function upToDate(assistant: Assistant, v: Json, node: string, cli: string): boo
     const here = found.filter((f) => f.event === event);
     if (here.length !== 1) return false;
     const { group, handler: h } = here[0];
+    if (assistant === "antigravity") return isDeepStrictEqual(h, handler(assistant, moment, node, cli, platform));
     const matches = matcher === undefined ? !Object.hasOwn(group, "matcher") : group.matcher === matcher;
-    return matches && isDeepStrictEqual(h, handler(assistant, moment, node, cli));
+    return matches && isDeepStrictEqual(h, handler(assistant, moment, node, cli, platform));
   });
 }
 
@@ -275,7 +379,12 @@ async function currentBytes(path: string): Promise<Buffer | null> {
  * Reads a settings file through its links (settled detail 18). A missing file counts as `{}`. Null means unusable
  * (C-39): not JSON, the wrong shape, not a regular file, or a link to a file that does not exist (settled detail 33).
  */
-async function readSettings(given: string): Promise<Settings | null> {
+async function readSettings(given: string, assistant: Assistant): Promise<Settings | null> {
+  if (assistant === "antigravity") {
+    const info = await lstat(given).catch((err: NodeJS.ErrnoException) => (err.code === "ENOENT" ? null : Promise.reject(err)));
+    if (!info) return { value: {}, real: resolve(given), bytes: null, mode: null };
+    if (info.isSymbolicLink() || !info.isFile()) return null;
+  }
   let real: string;
   try {
     real = await realpath(given);
@@ -293,7 +402,7 @@ async function readSettings(given: string): Promise<Settings | null> {
   } catch {
     return null;
   }
-  return usable(value) ? { value, real, bytes, mode: s.mode & 0o777 } : null;
+  return usableFor(assistant, value) ? { value, real, bytes, mode: s.mode & 0o777 } : null;
 }
 
 /**
@@ -353,10 +462,10 @@ type CommitOptions = { backup: boolean; beforeRename?: (attempt: number) => void
  * Just before the rename the file is read again; if another program changed it, the step starts again from the new
  * contents, at most SETTINGS_WRITE_TRIES times in all. `change` returns null when there is nothing to change.
  */
-async function commit(given: string, first: Settings, change: (v: Json) => Json | null, o: CommitOptions): Promise<Commit> {
+async function commit(given: string, assistant: Assistant, first: Settings, change: (v: Json) => Json | null, o: CommitOptions): Promise<Commit> {
   let current: Settings | null = first;
   for (let attempt = 1; attempt <= SETTINGS_WRITE_TRIES; attempt += 1) {
-    if (attempt > 1) current = await readSettings(given);
+    if (attempt > 1) current = await readSettings(given, assistant);
     if (!current) return "unusable";
     const next = change(current.value);
     if (next === null) return "nothing";
@@ -518,7 +627,9 @@ export function shellWords(command: string): string[] | null {
 function handlerPaths(assistant: Assistant, h: Json): { node: string | null; cli: string | null } {
   const words = assistant === "claude-code"
     ? [h.command, ...(Array.isArray(h.args) ? h.args : [])]
-    : shellWords(String(h.command)) ?? [];
+    : assistant === "antigravity"
+      ? (antigravityCommandWords(String(h.command)) ?? [])
+      : (shellWords(String(h.command)) ?? []);
   const node = typeof words[0] === "string" && words[0] ? words[0] : null;
   const cli = words.slice(1).find((w): w is string => typeof w === "string" && lastSegment(w) === "precedent.mjs") ?? null;
   return { node, cli };
@@ -651,9 +762,9 @@ export async function removePrecedentHooks(assistant: Assistant, given: string, 
     return r.removed > 0 ? r.value : null;
   };
   return attempt(async () => {
-    const read = await readSettings(given);
+    const read = await readSettings(given, assistant);
     if (!read) return "unusable";
-    return change(read.value) === null ? "nothing" : commit(given, read, change, { backup: false, beforeRename });
+    return change(read.value) === null ? "nothing" : commit(given, assistant, read, change, { backup: false, beforeRename });
   });
 }
 
@@ -698,7 +809,8 @@ export async function runHooksOn(o: HooksOnOptions): Promise<HooksOnResult> {
   }
   // Settled detail 29: "under a dist folder" means the file's own folder is named dist. GH-1005 D1: the stable shim
   // this environment records, `<config>/bin/precedent.mjs`, is a built CLI too.
-  if (basename(dirname(o.cliPath)) !== "dist" && o.cliPath !== shimPath(configDir(o.env, o.platform ?? process.platform))) {
+  const pathApi = platform === "win32" ? win32 : { basename, dirname };
+  if (pathApi.basename(pathApi.dirname(o.cliPath)) !== "dist" && o.cliPath !== shimPath(configDir(o.env, platform))) {
     err(C63F);
     await log.line("refused", "not_built");
     return { exit: 2, fileFailed: false };
@@ -789,8 +901,8 @@ export async function runHooksOn(o: HooksOnOptions): Promise<HooksOnResult> {
     const projectRoot = scope === "project" ? entry?.root ?? "" : "";
     const written = { written: assistant === "codex" ? [C66(name, given), C36] : [C66(name, given)], nothing: C25_ON(name, given) };
     try {
-      const read = await readSettings(given);
-      if (!read || upToDate(assistant, read.value, o.nodePath, o.cliPath)) {
+      const read = await readSettings(given, assistant);
+      if (!read || upToDate(assistant, read.value, o.nodePath, o.cliPath, platform)) {
         if (await reportWrite(read ? "nothing" : "unusable", given, written, report)) fail(1, true);
         continue;
       }
@@ -813,8 +925,8 @@ export async function runHooksOn(o: HooksOnOptions): Promise<HooksOnResult> {
         fail(8);
         continue;
       }
-      const change = (v: Json) => (upToDate(assistant, v, o.nodePath, o.cliPath) ? null : withPrecedent(assistant, withoutPrecedent(assistant, v).value, o.nodePath, o.cliPath));
-      const result = await attempt(() => commit(given, read, change, { backup: true, beforeRename: o.beforeRename }));
+      const change = (v: Json) => (upToDate(assistant, v, o.nodePath, o.cliPath, platform) ? null : withPrecedent(assistant, withoutPrecedent(assistant, v).value, o.nodePath, o.cliPath, platform));
+      const result = await attempt(() => commit(given, assistant, read, change, { backup: true, beforeRename: o.beforeRename }));
       if (await reportWrite(result, given, written, report)) { fail(1, true); continue; }
       // GH-1049: a project hook file holds this computer's paths, so setup's hint to keep it out of commits is printed.
       if (projectRoot && await notIgnored(projectRoot, given)) out(C110(given));

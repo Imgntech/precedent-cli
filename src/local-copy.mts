@@ -663,6 +663,13 @@ export function areaNames(copy: LocalCopy, ids: string[]): string[] {
   return names.sort((a, b) => a.localeCompare(b, "en"));
 }
 
+/** GH-990: true when the decision is tagged with at least one of `areaIds` (compared lower-cased, as scopedDecisions does). */
+export function decisionInAreas(copy: LocalCopy, decisionId: string, areaIds: string[]): boolean {
+  if (areaIds.length === 0) return false;
+  const row = copy.db.prepare("select 1 from decision_areas where decision_id = ? and lower(area_id) in (select lower(value) from json_each(?)) limit 1").get(decisionId, JSON.stringify(areaIds));
+  return row !== undefined;
+}
+
 /** The in-force Rules tagged with any of `areaIds`, in ref order. */
 export function rulesIn(copy: LocalCopy, areaIds: string[], today: string): CopyDecision[] {
   if (areaIds.length === 0) return [];

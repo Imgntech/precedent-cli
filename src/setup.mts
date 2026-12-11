@@ -4,7 +4,7 @@
 // it writes nothing into this folder. GH-1015: in a terminal it draws the whole flow with @clack/prompts (intro, the
 // scope and assistant questions, the plan note, the one confirmation, the sync spinner and the outro), through
 // `./vendor.mjs`; --scope, --assistant, --yes and --json keep the plain flow.
-import { ASSISTANTS, ASSISTANT_NAME, BINARY, binaryOnPath, configFolder, foundAssistants, hookSettingsPath, isAssistant, isScope, mcpUrl, type Assistant, type Scope } from "./assistants.mjs";
+import { ASSISTANTS, ASSISTANT_NAME, BINARY, binaryOnPath, configFolder, foundAssistants, hookSettingsPath, isAssistant, isScope, mcpUrl, needsBinary, type Assistant, type Scope } from "./assistants.mjs";
 import {
   C14, C14_OTHER, C15, C15_NO_FILE, C41, C41_OFF, C62, C63C, C63E, C63H, C73, C73_DECLINED, C73_NO_TTY, C73_QUESTION, C75, C77, C78, C92, C93, C94, C95, C96,
   C102, C102_USER, C102_USER_HINT, C102_PROJECT, C102_PROJECT_NONE, C103, C103_NOT_FOUND, C103_NO_BINARY, C103_CODEX_PROJECT, C104_TITLE, C104_LINE,
@@ -13,7 +13,7 @@ import {
 } from "./copy.mjs";
 import { profileKey, readCredentials, type Profile } from "./credentials.mjs";
 import { hookStates, runHooksOn, type HooksOnOptions } from "./hooks-install.mjs";
-import { bufferOutput, humanFor, installPlan, readInstallation, readMcpEntry, replacementOf, writeInstallation, type Human, type McpRead, type PlanAssistant } from "./installation.mjs";
+import { bufferOutput, humanFor, installPlan, readAntigravityMcp, readInstallation, readMcpEntry, replacementOf, writeInstallation, type Human, type McpRead, type PlanAssistant } from "./installation.mjs";
 import { readCopySummary } from "./local-copy.mjs";
 import { commandLog, errorCode, type CommandLog } from "./log.mjs";
 import { cacheDir, configDir, logPath, profileDir, type Env } from "./paths.mjs";
@@ -165,8 +165,8 @@ async function run(o: SetupOptions, log: CommandLog, platform: NodeJS.Platform):
   const onPath = new Map<Assistant, boolean>();
   const selectable: Assistant[] = [];
   for (const id of ASSISTANTS) {
-    // GH-1003: OpenCode needs no binary, because nothing it installs ever runs an `opencode` command.
-    const on = id === "opencode" ? true : Boolean(await binaryOnPath(id, o.env, platform));
+    // GH-1003 / GH-1087: OpenCode and Antigravity need no binary, because setup never runs an `opencode` or `agy` command.
+    const on = !needsBinary(id) ? true : Boolean(await binaryOnPath(id, o.env, platform));
     onPath.set(id, on);
     if (foundAssistantsList.includes(id) && on) selectable.push(id);
   }
@@ -237,17 +237,19 @@ async function run(o: SetupOptions, log: CommandLog, platform: NodeJS.Platform):
 
   // 4. A chosen assistant whose command is not on PATH stops the run before any change (non-interactive, or --assistant).
   for (const id of chosen) {
-    if (id === "opencode") continue;
+    if (!needsBinary(id)) continue;
     if (!(await binaryOnPath(id, o.env, platform))) return failed("binary", C78(ASSISTANT_NAME[id], configFolder(id, o.env), BINARY[id]), 1);
   }
 
   // GH-1015 item 5: read each chosen assistant's live connection once, so the plan and the replacement agree and no
-  // second `mcp get` runs inside the installer.
+  // second `mcp get` runs inside the installer. GH-1087: Antigravity reads mcp_config.json directly.
   const liveMcp = new Map<Assistant, McpRead>();
   for (const id of chosen) {
     if (id === "opencode") continue;
-    const mcp = await readMcpEntry(id, o.env, o.cwd, platform, o.clientTimeoutMs);
-    if (mcp.kind === "error") return failed("mcp", C75(ASSISTANT_NAME[id], mcp.message), 1);
+    const mcp = id === "antigravity"
+      ? await readAntigravityMcp(o.env, resolve(root), scope)
+      : await readMcpEntry(id, o.env, o.cwd, platform, o.clientTimeoutMs);
+    if (mcp.kind === "error") return failed("mcp", id === "antigravity" ? mcp.message : C75(ASSISTANT_NAME[id], mcp.message), 1);
     liveMcp.set(id, mcp);
   }
   plan = {

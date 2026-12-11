@@ -42,7 +42,7 @@ export function paint(role: Role, text: string, on: boolean): string {
 }
 
 /** The CLI's own subcommands, from the dispatcher in `precedent.mts`. */
-const PRECEDENT_SUBCOMMANDS = "sign-in|sign-out|status|sync|search|show|setup|upgrade|uninstall|hooks|help";
+const PRECEDENT_SUBCOMMANDS = "sign-in|sign-out|status|sync|search|show|check|setup|upgrade|uninstall|hooks|prompt-search|help";
 /** The subcommands that follow an assistant's name in `copy.mts`. */
 const ASSISTANT_SUBCOMMANDS = "mcp";
 /** A command's flags, as GH-1014 settles them. */
@@ -55,7 +55,7 @@ const FLAGS = "(?: --?[a-z][a-z-]*(?:[ =][^\\s.,]+)?)*";
  */
 const COMMAND = new RegExp(
   `\\b(?:npx @imgntech\\/precedent-cli|precedent) (?:${PRECEDENT_SUBCOMMANDS})(?: (?:on|off|run))?${FLAGS}` +
-    `|\\b(?:claude|codex|opencode) (?:${ASSISTANT_SUBCOMMANDS})${FLAGS}`,
+    `|\\b(?:claude|codex|opencode|agy) (?:${ASSISTANT_SUBCOMMANDS})${FLAGS}`,
   "g",
 );
 

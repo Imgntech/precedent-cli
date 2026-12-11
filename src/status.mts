@@ -3,18 +3,20 @@
 // credentials file that cannot be parsed (GH-854 settled detail 38).
 import {
   C15, C23, C23_ACCESS, C23_FAILURES, C23_NO_COPY, C23_NONE, C23_REFUSED, C24, C24_BOUND_ELSEWHERE, C24_DROPPED, C24_NONE, C24_NOT_FOUND,
-  C25_GONE, C25_OFF, C25_ON, C26, C27, C27_FTS5, C28, C28_NONE, C69, C79, C87, C88, C89, C90, C92,
+  C25_GONE, C25_OFF, C25_ON, C26, C27, C27_FTS5, C28, C28_NONE, C69, C79, C87, C88, C89, C90, C92, C113, approxTokens,
 } from "./copy.mjs";
 import { CredentialsError, readCredentials } from "./credentials.mjs";
 import { followsText } from "./hook-output.mjs";
 import { dateInWords } from "./dates.mjs";
+import { sessionBlockFigures } from "./hooks-run.mjs";
 import { ASSISTANT_NAME, hookStates, olderReminders, reminderFiles } from "./hooks-install.mjs";
-import { installationPath, readInstallation, readMcpEntry } from "./installation.mjs";
+import { installationPath, readAntigravityMcp, readInstallation, readMcpEntry } from "./installation.mjs";
 import { fts5Available, readCopySummary } from "./local-copy.mjs";
 import { commandLog, errorCode, readLog } from "./log.mjs";
 import { cacheDir, configDir, credentialsPath, deploymentHost, profileDir, type Env } from "./paths.mjs";
 import { resolveRepository, type Repository } from "./repository.mjs";
 import { noProfileMessage } from "./search.mjs";
+import { promptSearchStatusLine, readCliSettings } from "./settings.mjs";
 import { readState } from "./sync.mjs";
 import { isAssistant, type Assistant, type Scope } from "./assistants.mjs";
 import type { Installation, PluginRecord } from "./installation.mjs";
@@ -161,6 +163,13 @@ async function verifyAssistants(installed: InstalledAssistant[], o: { env: Env; 
       const current = rec !== undefined && (await pluginState(rec)) === "current";
       return [a.id, current ? { state: "current", endpoint: a.endpoint } : { state: "unknown", endpoint: null }];
     }
+    if (a.id === "antigravity") {
+      const rec = o.record?.assistants["antigravity"];
+      if (!rec) return [a.id, { state: "unknown", endpoint: null }];
+      const live = await readAntigravityMcp(o.env, rec.root ?? "", rec.scope);
+      if (live.kind === "present" && live.endpoint !== null) return [a.id, { state: live.endpoint === a.endpoint ? "current" : "changed", endpoint: live.endpoint }];
+      return [a.id, { state: "unknown", endpoint: null }];
+    }
     const live = await readMcpEntry(a.id as Assistant, o.env, o.cwd, o.platform, o.clientTimeoutMs);
     if (live.kind === "present" && live.endpoint !== null) return [a.id, { state: live.endpoint === a.endpoint ? "current" : "changed", endpoint: live.endpoint }];
     return [a.id, { state: "unknown", endpoint: null }];
@@ -197,6 +206,10 @@ export async function status(o: StatusOptions): Promise<number> {
     // The order of settled detail 16: the credentials file, then the state. Other users can read an insecure file, so
     // nothing in it is used, and C-27 says why there is no repository line.
     const repo = read.state === "insecure" ? null : await resolveRepository(o.cwd ?? process.cwd(), profiles, cache);
+    // GH-1071: the repository line, and the Figures for a new Claude Code session, before the copy is closed. The
+    // figures are read only when the line is printed, so a repository that prints nothing writes no sessionBlock either.
+    const repositoryText = repo ? repositoryLine(repo) : null;
+    const figures = repo && repo.state === "ok" && repositoryText && repo.copy ? await sessionBlockFigures(repo, now()) : null;
     repo?.copy?.close();
     const rows = await Promise.all(profiles.map(async (p) => {
       const dir = profileDir(cache, p.deployment, p.workspaceId);
@@ -206,6 +219,7 @@ export async function status(o: StatusOptions): Promise<number> {
     const fts5 = await (o.fts5 ?? fts5Available)();
     const nodeVersion = o.nodeVersion ?? process.versions.node;
     const hooks = await hookStates(o.env, installation.record);
+    const promptSearch = await readCliSettings(config);
     const reminders = await olderReminders(o.env, o.cwd ?? process.cwd());
 
     if (o.json) {
@@ -230,7 +244,13 @@ export async function status(o: StatusOptions): Promise<number> {
           localCopyBytes: c?.bytes ?? null,
         })),
         repository: repositoryJson(repo),
+        // GH-1071: null whenever the C-113 line is not printed.
+        sessionBlock: figures === null ? null : {
+          rulesTotal: figures.total, rulesAtStart: figures.atStart, rulesWithFirstPrompt: figures.total - figures.atStart,
+          chars: figures.text.length, approxTokens: approxTokens(figures.text.length),
+        },
         hooks: hooks.map(({ assistant, file, on, events, nodePathExists, cliPathExists }) => ({ assistant, file, on, events, nodePathExists, cliPathExists })),
+        promptSearch: { state: promptSearch.promptSearch, source: promptSearch.source },
         projectReminders: reminders,
         hookRuns: runs,
         installation: installation.state === "ok"
@@ -259,8 +279,9 @@ export async function status(o: StatusOptions): Promise<number> {
       // GH-1014 criterion 6: a sync that failed makes the local copy stale, and is one of the three attention values.
       out(parts.join(" "), s.failures > 0);
     }
-    const repositoryText = repo ? repositoryLine(repo) : null;
     if (repositoryText) out(repositoryText);
+    // GH-1071: straight after C-24, what a new Claude Code session loads of the Rules for every file.
+    if (figures) out(C113(figures.total, figures.atStart, figures.text.length, figures.total - figures.atStart));
     // GH-855 settled details 24, 37 and 41: after the repository line, C-25 for each assistant whose config folder exists, then C-26 per file.
     for (const h of hooks) {
       if (!h.folderExists) continue;
@@ -268,6 +289,8 @@ export async function status(o: StatusOptions): Promise<number> {
       if (!h.on) out(C25_OFF(name));
       else out(h.nodePathExists && h.cliPathExists ? C25_ON(name, h.file) : `${C25_ON(name, h.file)} ${C25_GONE}`);
     }
+    // GH-991: straight after the hook lines, before any C-26 line.
+    out(promptSearchStatusLine(promptSearch, config));
     // GH-1002: each recorded assistant, its skill's state and who owns its connection, then --verify's live check.
     for (const a of installation.assistants) {
       if (!a.known) { out(C89(a.id)); continue; }

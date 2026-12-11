@@ -17,6 +17,10 @@ export type HttpRequest = {
   /** Sent as application/x-www-form-urlencoded. */
   form?: Record<string, string>;
   timeoutMs?: number;
+  /** GH-990: cancels the request when the caller stops waiting. */
+  signal?: AbortSignal;
+  /** GH-990: injectable fetch for tests; defaults to the global fetch. */
+  fetch?: typeof fetch;
   /** GH-1002: the body is read in chunks and the request is refused once it exceeds this many bytes. Existing callers pass nothing. */
   maxBytes?: number;
 };
@@ -66,12 +70,13 @@ export async function request(url: string, r: HttpRequest): Promise<HttpAnswer> 
     headers["Content-Type"] = "application/x-www-form-urlencoded";
     body = new URLSearchParams(r.form).toString();
   }
-  const res = await fetch(url, {
+  const timeout = AbortSignal.timeout(r.timeoutMs ?? HTTP_TIMEOUT_MS);
+  const res = await (r.fetch ?? fetch)(url, {
     method: body === undefined ? "GET" : "POST",
     headers,
     body,
     redirect: "error",
-    signal: AbortSignal.timeout(r.timeoutMs ?? HTTP_TIMEOUT_MS),
+    signal: r.signal ? AbortSignal.any([r.signal, timeout]) : timeout,
   });
   const text = await readBody(res, r.maxBytes);
   let json: unknown;

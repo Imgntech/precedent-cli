@@ -8,10 +8,10 @@
 // argv array under a timeout.
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { lstat, mkdir, readFile, rename, rm } from "node:fs/promises";
+import { link, lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
-  ASSISTANT_NAME, BINARY, binaryOnPath, clientArgv, configFolder, hookSettingsPath, isAssistant, isScope, mcpAdd, mcpGet, mcpRemove, mcpUrl, opencodeSkillPaths,
+  ASSISTANT_NAME, BINARY, binaryOnPath, clientArgv, configFolder, hookSettingsPath, isAssistant, isScope, mcpAdd, mcpConfigPath, mcpGet, mcpRemove, mcpUrl, needsBinary, opencodeSkillPaths,
   SERVER_NAME, hookPluginPath, serverPluginPath, skillPath, settingsPath, type Assistant, type Scope,
 } from "./assistants.mjs";
 import {
@@ -20,7 +20,7 @@ import {
 } from "./copy.mjs";
 import { hooksOff, removePrecedentHooks, runHooksOn } from "./hooks-install.mjs";
 import { request } from "./http.mjs";
-import { BUNDLE_MAX_BYTES, BUNDLE_TIMEOUT_MS, CLIENT_TIMEOUT_MS } from "./limits.mjs";
+import { BUNDLE_MAX_BYTES, BUNDLE_TIMEOUT_MS, CLIENT_TIMEOUT_MS, TEMP_NAME_TRIES } from "./limits.mjs";
 import { commandLog } from "./log.mjs";
 import { cacheDir, configDir, logPath, type Env } from "./paths.mjs";
 import { hookPlugin, pluginKind, serverPlugin, type PluginKind } from "./plugin.mjs";
@@ -322,6 +322,119 @@ export async function readMcpEntry(assistant: Assistant, env: Env, cwd: string, 
   return { kind: "present", endpoint: urlLine(result.stdout), scope: scopeLine(result.stdout) };
 }
 
+// ---- GH-1087: Antigravity direct mcp_config.json management --------------------------------------
+
+type AntigravityMcpFile =
+  | { state: "missing" }
+  | { state: "refused"; message: string }
+  | { state: "ok"; value: Record<string, unknown>; bytes: Buffer; mode: number; hasEntry: boolean; endpoint: string | null };
+
+async function readAntigravityMcpConfig(path: string): Promise<AntigravityMcpFile> {
+  const info = await lstat(path).catch((err: NodeJS.ErrnoException) => (err.code === "ENOENT" ? null : Promise.reject(err)));
+  if (!info) return { state: "missing" };
+  if (info.isSymbolicLink()) return { state: "refused", message: C81(path) };
+  if (info.isDirectory() || !info.isFile()) return { state: "refused", message: C81_FILE(path) };
+  const bytes = await readFile(path);
+  let value: unknown;
+  try {
+    value = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    return { state: "refused", message: C39(path) };
+  }
+  if (!isPlainObject(value)) return { state: "refused", message: C39(path) };
+  if (Object.hasOwn(value, "mcpServers") && !isPlainObject(value.mcpServers)) return { state: "refused", message: C39(path) };
+  const servers = Object.hasOwn(value, "mcpServers") ? (value.mcpServers as Record<string, unknown>) : null;
+  if (!servers || !Object.hasOwn(servers, SERVER_NAME)) {
+    return { state: "ok", value, bytes, mode: info.mode & 0o777, hasEntry: false, endpoint: null };
+  }
+  const entry = servers[SERVER_NAME];
+  const endpoint = isPlainObject(entry)
+    ? typeof entry.url === "string" && entry.url
+      ? entry.url
+      : typeof entry.serverUrl === "string" && entry.serverUrl
+        ? entry.serverUrl
+        : null
+    : null;
+  return { state: "ok", value, bytes, mode: info.mode & 0o777, hasEntry: true, endpoint };
+}
+
+/** GH-1087: reads Antigravity's `mcp_config.json` directly (no `agy` subprocess). Reads both `url` and legacy `serverUrl`. */
+export async function readAntigravityMcp(env: Env, root: string, scope: Scope): Promise<McpRead> {
+  const file = await readAntigravityMcpConfig(mcpConfigPath("antigravity", env, root, scope));
+  if (file.state === "missing") return { kind: "absent" };
+  if (file.state === "refused") return { kind: "error", message: file.message };
+  if (!file.hasEntry) return { kind: "absent" };
+  return { kind: "present", endpoint: file.endpoint, scope };
+}
+
+async function backupOnce(path: string, bytes: Buffer, mode: number): Promise<void> {
+  const backup = `${path}.precedent.bak`;
+  let tmp = "";
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  for (let tries = 1; ; tries += 1) {
+    tmp = `${backup}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      handle = await open(tmp, "wx", mode);
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST" || tries >= TEMP_NAME_TRIES) throw err;
+    }
+  }
+  try {
+    await handle.chmod(mode);
+    await handle.writeFile(bytes);
+    await handle.sync();
+  } catch (err) {
+    await handle.close().catch(() => undefined);
+    await rm(tmp, { force: true }).catch(() => undefined);
+    throw err;
+  }
+  await handle.close();
+  try {
+    await link(tmp, backup);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+  } finally {
+    await rm(tmp, { force: true });
+  }
+}
+
+async function writeAntigravityMcp(path: string, url: string): Promise<{ written: boolean; path: string; sha256: string } | Error> {
+  const current = await readAntigravityMcpConfig(path);
+  if (current.state === "refused") return new Error(current.message);
+  const existing = current.state === "ok" ? current.value : {};
+  const servers = Object.hasOwn(existing, "mcpServers") && isPlainObject(existing.mcpServers) ? existing.mcpServers : {};
+  const nextServers = Object.fromEntries([...Object.entries(servers).filter(([k]) => k !== SERVER_NAME), [SERVER_NAME, { url }]]);
+  const nextObj = Object.hasOwn(existing, "mcpServers")
+    ? Object.fromEntries(Object.entries(existing).map(([k, v]) => [k, k === "mcpServers" ? nextServers : v]))
+    : Object.fromEntries([...Object.entries(existing), ["mcpServers", nextServers]]);
+  const nextBytes = Buffer.from(`${JSON.stringify(nextObj, null, 2)}\n`, "utf8");
+  const nextHash = sha256(nextBytes);
+  if (current.state === "ok" && current.bytes.equals(nextBytes)) return { written: false, path, sha256: nextHash };
+  if (current.state === "ok") await backupOnce(path, current.bytes, current.mode);
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const written = await writeFileAtomic(path, nextBytes, current.state === "ok" ? { expectedHash: sha256(current.bytes) } : {});
+  if (!written.ok) return new Error(refusalMessage(written.refusal, path));
+  return { written: true, path, sha256: written.sha256 };
+}
+
+async function removeAntigravityMcp(path: string, onlyEndpoint?: string): Promise<{ removed: boolean } | Error> {
+  const current = await readAntigravityMcpConfig(path);
+  if (current.state === "missing") return { removed: false };
+  if (current.state === "refused") return new Error(current.message);
+  if (!current.hasEntry) return { removed: false };
+  if (onlyEndpoint !== undefined && current.endpoint !== onlyEndpoint) return { removed: false };
+  const servers = current.value.mcpServers as Record<string, unknown>;
+  const kept = Object.entries(servers).filter(([k]) => k !== SERVER_NAME);
+  const nextObj = kept.length === 0
+    ? Object.fromEntries(Object.entries(current.value).filter(([k]) => k !== "mcpServers"))
+    : Object.fromEntries(Object.entries(current.value).map(([k, v]) => [k, k === "mcpServers" ? Object.fromEntries(kept) : v]));
+  const nextBytes = Buffer.from(`${JSON.stringify(nextObj, null, 2)}\n`, "utf8");
+  const written = await writeFileAtomic(path, nextBytes, { expectedHash: sha256(current.bytes) });
+  if (!written.ok) return new Error(refusalMessage(written.refusal, path));
+  return { removed: true };
+}
+
 // ---- shared reporting ----------------------------------------------------------------------------
 
 /**
@@ -537,6 +650,8 @@ export async function installPlan(o: InstallOptions): Promise<InstallOutcome> {
     replaces: string | null | undefined;
     /** GH-1049: the recorded hooks file to move Precedent's handlers out of, when a scope or root change moves them. */
     moveHooksFrom: string | null;
+    /** GH-1087: Antigravity's older mcp_config.json path to clean up on a scope or root move. */
+    moveMcpFrom: { path: string; endpoint: string } | null;
   };
   const pre: Pre[] = [];
   for (const plan of o.plan.assistants) {
@@ -592,16 +707,22 @@ export async function installPlan(o: InstallOptions): Promise<InstallOutcome> {
           stale.push({ kind, path: recorded.path });
         }
       }
-      pre.push({ plan, path: chosen, hash, exists: info !== null, entry: true, binary: "", plugins: pluginPaths, stale, mcp: { kind: "absent" }, replaces: undefined, moveHooksFrom: null });
+      pre.push({ plan, path: chosen, hash, exists: info !== null, entry: true, binary: "", plugins: pluginPaths, stale, mcp: { kind: "absent" }, replaces: undefined, moveHooksFrom: null, moveMcpFrom: null });
       continue;
     }
-    const binary = await binaryOnPath(plan.id, o.env, o.platform);
-    if (!binary) return fail("binary", C78(ASSISTANT_NAME[plan.id], configFolder(plan.id, o.env), BINARY[plan.id]));
+    let binary = "";
+    if (needsBinary(plan.id)) {
+      const foundBin = await binaryOnPath(plan.id, o.env, o.platform);
+      if (!foundBin) return fail("binary", C78(ASSISTANT_NAME[plan.id], configFolder(plan.id, o.env), BINARY[plan.id]));
+      binary = foundBin;
+    }
     // GH-1015 item 5: the caller (setup) reads the live entry once and hands it here, so no second `mcp get` runs. A
-    // connection at another address is replaced below, not refused.
-    const mcp = o.live?.get(plan.id) ?? (await readMcpEntry(plan.id, o.env, o.cwd, o.platform, o.clientTimeoutMs));
+    // connection at another address is replaced below, not refused. GH-1087: Antigravity reads mcp_config.json directly.
+    const mcp = o.live?.get(plan.id) ?? (plan.id === "antigravity"
+      ? await readAntigravityMcp(o.env, projRoot, plan.scope)
+      : await readMcpEntry(plan.id, o.env, o.cwd, o.platform, o.clientTimeoutMs));
     if (mcp.kind === "no-binary") return fail("binary", C78(ASSISTANT_NAME[plan.id], configFolder(plan.id, o.env), BINARY[plan.id]));
-    if (mcp.kind === "error") return fail("mcp", C75(ASSISTANT_NAME[plan.id], mcp.message));
+    if (mcp.kind === "error") return fail("mcp", plan.id === "antigravity" ? mcp.message : C75(ASSISTANT_NAME[plan.id], mcp.message));
     const replaces = replacementOf(mcp, ourUrl);
     if (replaces !== undefined) plan.replaces = replaces;
     const path = skillPath(plan.id, o.env, projRoot, plan.scope);
@@ -626,13 +747,25 @@ export async function installPlan(o: InstallOptions): Promise<InstallOutcome> {
       if (removal instanceof Error || removal === "changed") return fail("hooks", C62(logPath(cacheDir(o.env))));
       if (removal === "unusable") return fail("hooks", C39(moveHooksFrom));
     }
-    pre.push({ plan, path, hash, exists: info !== null, entry: mcp.kind === "present", binary, plugins: [], stale: [], mcp, replaces, moveHooksFrom });
+    // GH-1087: on an Antigravity scope/root move, pre-flight the old mcp_config.json before writing anything.
+    let moveMcpFrom: { path: string; endpoint: string } | null = null;
+    if (plan.id === "antigravity" && previousEntry && previousEntry.mcp.owned) {
+      const oldMcpPath = mcpConfigPath("antigravity", o.env, previousEntry.root ?? "", previousEntry.scope);
+      const newMcpPath = mcpConfigPath("antigravity", o.env, projRoot, plan.scope);
+      if (oldMcpPath !== newMcpPath) {
+        const oldCheck = await readAntigravityMcpConfig(oldMcpPath);
+        if (oldCheck.state === "refused") return fail("mcp", oldCheck.message);
+        moveMcpFrom = { path: oldMcpPath, endpoint: previousEntry.mcp.endpoint };
+      }
+    }
+    pre.push({ plan, path, hash, exists: info !== null, entry: mcp.kind === "present", binary, plugins: [], stale: [], mcp, replaces, moveHooksFrom, moveMcpFrom });
   }
 
   const files: { path: string; sha256: string }[] = [];
   const commands: string[][] = [];
   const installed: Assistant[] = [];
   const current: Assistant[] = [];
+  const writtenSkills = new Set<string>();
 
   for (const item of pre) {
     const id = item.plan.id;
@@ -645,7 +778,7 @@ export async function installPlan(o: InstallOptions): Promise<InstallOutcome> {
     // GH-1015 item 5: a connection at another address is removed first, before anything else is written for this
     // assistant, through the client's own command and only for the server named precedent. A failure stops with C-75
     // and leaves the entry in place.
-    if (item.replaces !== undefined) {
+    if (item.replaces !== undefined && id !== "antigravity") {
       const command = mcpRemove(id, SERVER_NAME, item.mcp.kind === "present" ? item.mcp.scope : null);
       const argv = command && clientArgv(o.platform, item.binary, command);
       if (!command || !argv) return fail("mcp", C75(ASSISTANT_NAME[id], C75_UNSAFE), { record, files, commands, bundleVersion: bundle.version });
@@ -654,7 +787,7 @@ export async function installPlan(o: InstallOptions): Promise<InstallOutcome> {
       if (removed.code !== 0) return fail("mcp", C75(ASSISTANT_NAME[id], removed.stderr.trim() || C75_SILENT), { record, files, commands, bundleVersion: bundle.version });
       did = true;
     }
-    if (item.hash !== skillHash) {
+    if (item.hash !== skillHash && !writtenSkills.has(item.path)) {
       // The writer refuses a parent that is not a directory, so the skill's own folder is created first (0700, like
       // hooks on), after every refusal above has been checked and the plan confirmed.
       await mkdir(dirname(item.path), { recursive: true, mode: 0o700 });
@@ -662,6 +795,7 @@ export async function installPlan(o: InstallOptions): Promise<InstallOutcome> {
       if (!written.ok) return fail("skill", refusalMessage(written.refusal, item.path), { record, files, commands, bundleVersion: bundle.version });
       files.push({ path: item.path, sha256: written.sha256 });
       created.push(item.path);
+      writtenSkills.add(item.path);
       did = true;
     }
     record.skills[item.path] = { sha256: skillHash, users: unique([...(record.skills[item.path]?.users ?? []), id]) };
@@ -720,7 +854,24 @@ export async function installPlan(o: InstallOptions): Promise<InstallOutcome> {
     // still the plain regular file Precedent wrote; otherwise it is left in place and reported with C-91.
     if (abandoned) await deleteAbandonedSkill(abandoned.path, abandoned.sha256, o.human);
     // GH-1015 item 5: an absent entry is added, and so is one just removed, so the replacement lands on our endpoint.
-    if (!item.entry || item.replaces !== undefined) {
+    if (id === "antigravity") {
+      if (item.moveMcpFrom) {
+        const cleaned = await removeAntigravityMcp(item.moveMcpFrom.path, item.moveMcpFrom.endpoint);
+        if (cleaned instanceof Error) return fail("mcp", cleaned.message, { record, files, commands, bundleVersion: bundle.version });
+        if (cleaned.removed) did = true;
+      }
+      if (!item.entry || item.replaces !== undefined) {
+        const target = mcpConfigPath("antigravity", o.env, projRoot, item.plan.scope);
+        const written = await writeAntigravityMcp(target, ourUrl);
+        if (written instanceof Error) return fail("mcp", written.message, { record, files, commands, bundleVersion: bundle.version });
+        if (written.written) {
+          files.push({ path: written.path, sha256: written.sha256 });
+          did = true;
+        }
+        record.assistants[id]!.mcp.owned = true;
+        await writeInstallation(config, record);
+      }
+    } else if (!item.entry || item.replaces !== undefined) {
       // `commands` records the logical command (`["claude", "mcp", "add", ...]`), as the JSON shape names it, not the
       // resolved path, so the output carries no home path.
       const command = mcpAdd(id, ourUrl, item.plan.scope)!;
@@ -730,6 +881,7 @@ export async function installPlan(o: InstallOptions): Promise<InstallOutcome> {
       const result = await run(argv, o.env, o.cwd, o.clientTimeoutMs);
       if (result.code !== 0) return fail("mcp", C75(ASSISTANT_NAME[id], result.stderr.trim() || C75_SILENT), { record, files, commands, bundleVersion: bundle.version });
       record.assistants[id]!.mcp.owned = true;
+      await writeInstallation(config, record);
       did = true;
     }
     (did ? installed : current).push(id);
@@ -919,8 +1071,15 @@ export async function upgrade(o: UpgradeOptions): Promise<number> {
       if (hash !== entry.sha256 && hash !== skillHash) return failed("skill", C82(path));
     }
     for (const id of known) {
-      if (id === "opencode") continue;
+      if (!needsBinary(id)) continue;
       if (!(await binaryOnPath(id, o.env, platform))) return failed("binary", C78(ASSISTANT_NAME[id], configFolder(id, o.env), BINARY[id]));
+    }
+    // GH-1087: pre-flight Antigravity's mcp_config.json before writing any skill or record.
+    for (const id of known) {
+      if (id !== "antigravity") continue;
+      const entry = record.assistants[id];
+      const check = await readAntigravityMcpConfig(mcpConfigPath("antigravity", o.env, entry.root ?? "", entry.scope));
+      if (check.state === "refused") return failed("mcp", check.message);
     }
     // GH-1003: OpenCode's recorded plugins are checked before any write too (criterion 8): a hand-edited file (neither
     // the recorded bytes nor the generator's) stops the run and changes nothing. A missing file is recreated below.
@@ -982,6 +1141,30 @@ export async function upgrade(o: UpgradeOptions): Promise<number> {
         entry.mcp.endpoint = url;
         entry.mcp.scope = entry.scope;
         entry.mcp.owned = true;
+        continue;
+      }
+      if (id === "antigravity") {
+        const mcpPath = mcpConfigPath("antigravity", o.env, entry.root ?? "", entry.scope);
+        const live = await readAntigravityMcp(o.env, entry.root ?? "", entry.scope);
+        if (live.kind === "error") return failed("mcp", live.message);
+        const needsWrite = !entry.mcp.owned || live.kind === "absent" || (live.kind === "present" && live.endpoint !== url);
+        if (needsWrite) {
+          const written = await writeAntigravityMcp(mcpPath, url);
+          if (written instanceof Error) return failed("mcp", written.message);
+          if (written.written) files.push({ path: written.path, sha256: written.sha256 });
+          entry.mcp.owned = true;
+        }
+        entry.mcp.serverName = SERVER_NAME;
+        entry.mcp.endpoint = url;
+        entry.mcp.scope = entry.scope;
+        if (needsWrite) await writeInstallation(config, record);
+        if (entry.hooks.installed && !o.yes) {
+          const result = await runHooksOn({
+            env: o.env, stdin: o.stdin, stdout: o.stderr, stderr: o.stderr, cwd: o.cwd, cliVersion: o.cliVersion,
+            cliPath: hookCli, nodePath: o.nodePath, now: o.now, platform, assistant: id, file: entry.hooks.file, beforeRename: o.beforeRename,
+          });
+          if (result.fileFailed) hooksFailed = true;
+        }
         continue;
       }
       const live = await readMcpEntry(id, o.env, o.cwd, platform, o.clientTimeoutMs);
@@ -1082,8 +1265,14 @@ export async function uninstall(o: UninstallOptions): Promise<number> {
     }
     const binaries = new Map<Assistant, string>();
     for (const id of known) {
-      // GH-1003 decision 4: OpenCode needs no binary, and its MCP entry is its plugin, removed below.
-      if (id === "opencode") continue;
+      // GH-1003 / GH-1087: OpenCode and Antigravity need no binary; Antigravity's mcp_config.json is pre-flighted below.
+      if (id === "antigravity") {
+        const entry = record.assistants[id];
+        const check = await readAntigravityMcpConfig(mcpConfigPath("antigravity", o.env, entry.root ?? "", entry.scope));
+        if (check.state === "refused") return failed("mcp", check.message);
+        continue;
+      }
+      if (!needsBinary(id)) continue;
       const binary = await binaryOnPath(id, o.env, platform);
       if (!binary) return failed("binary", C78(ASSISTANT_NAME[id], configFolder(id, o.env), BINARY[id]));
       const live = await readMcpEntry(id, o.env, o.cwd, platform, o.clientTimeoutMs);
@@ -1147,6 +1336,12 @@ export async function uninstall(o: UninstallOptions): Promise<number> {
     for (const id of known) {
       if (id === "opencode") continue;
       const entry = record.assistants[id];
+      if (id === "antigravity") {
+        if (!entry.mcp.owned) continue;
+        const removedMcp = await removeAntigravityMcp(mcpConfigPath("antigravity", o.env, entry.root ?? "", entry.scope), entry.mcp.endpoint);
+        if (removedMcp instanceof Error) return failed("mcp", removedMcp.message);
+        continue;
+      }
       const live = await readMcpEntry(id, o.env, o.cwd, platform, o.clientTimeoutMs);
       if (live.kind !== "present" || live.endpoint !== entry.mcp.endpoint) continue;
       const scope = live.scope ?? entry.mcp.scope;
