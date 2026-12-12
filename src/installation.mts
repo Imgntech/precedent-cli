@@ -16,7 +16,7 @@ import {
 } from "./assistants.mjs";
 import {
   C39, C62, C63C, C74, C74_CURRENT, C75, C75_SILENT, C75_TIMEOUT, C75_UNSAFE, C76, C78, C79, C80, C81, C81_FILE, C81_PARENT, C82, C83,
-  C85, C86, C89, C91, C92, C97, C99,
+  C85, C86, C89, C91, C92, C97, C99, C123, C124, C125,
 } from "./copy.mjs";
 import { hooksOff, removePrecedentHooks, runHooksOn } from "./hooks-install.mjs";
 import { request } from "./http.mjs";
@@ -992,29 +992,68 @@ export async function upgrade(o: UpgradeOptions): Promise<number> {
     }
     // GH-1005 item 4: the CLI updates its own copy before the assistant refresh, so everything below points at the
     // new copy. It runs only for `--cli`, or when `setup` installed a copy, never for a plain checkout build.
-    const { readCliState, upgradeCli, refreshUpdateCheck } = await import("./self.mjs");
-    const cliStateBefore = await readCliState(config);
+    // GH-1106: a run this CLI handed to a newly installed copy carries the marker, and skips the self-update entirely,
+    // so the hand-off cannot loop. `hookCli` stays the child's own `cliPath`, which already names the installed copy.
+    const handedFrom = o.env.PRECEDENT_UPGRADE_FROM;
     let hookCli = o.cliPath;
-    if (o.cli === true || cliStateBefore) {
-      const result = await upgradeCli({ env: o.env, platform, cliVersion: o.cliVersion, nodePath: o.nodePath, stderr: o.stderr });
-      if (result.ok) {
-        hookCli = result.shim;
-        // GH-1005 finding 1: the check asks the version now installed, so a run that just upgraded to the newest does
-        // not immediately say a newer one is available.
-        const newer = await refreshUpdateCheck({ env: o.env, platform, cliVersion: result.version, now: o.now });
-        if (newer) human.progress(C92(newer));
-      } else if (result.kind === "failed" || o.cli === true) {
-        // An attempted update that failed is fatal (criterion 7), and `--cli` is fatal whenever the CLI cannot update.
-        const message = result.kind === "failed" ? result.message : C97(result.reason);
-        human.err(message);
-        await log.line("failed", "cli");
-        emit(false, null, null, null, { code: "cli", message });
-        return 1;
-      } else {
-        // GH-1005 D7/CF1: a plain upgrade keeps going when the registry cannot be read; the recorded shim still names
-        // the installed copy, so the skill, connection and hook refresh below runs as usual.
-        human.err(C99(result.reason));
-        hookCli = cliStateBefore?.shim ?? o.cliPath;
+    if (!handedFrom) {
+      const { readCliState, upgradeCli, refreshUpdateCheck } = await import("./self.mjs");
+      const cliStateBefore = await readCliState(config);
+      if (o.cli === true || cliStateBefore) {
+        const result = await upgradeCli({ env: o.env, platform, cliVersion: o.cliVersion, nodePath: o.nodePath, stderr: o.stderr });
+        if (result.ok) {
+          hookCli = result.shim;
+          // GH-1005 finding 1: the check asks the version now installed, so a run that just upgraded to the newest does
+          // not immediately say a newer one is available.
+          const newer = await refreshUpdateCheck({ env: o.env, platform, cliVersion: result.version, now: o.now });
+          if (newer) human.progress(C92(newer));
+          if (result.version !== o.cliVersion) {
+            // GH-1106: the rest of the refresh belongs to the new version's code, not to this process's copy of it, so
+            // the whole run is handed over and the child's exit code becomes this run's. The marker above stops the
+            // child updating the CLI again. `--cli` is never passed on: the child is already the installed copy.
+            human.progress(C123(o.cliVersion, result.version));
+            await log.line("handed_off");
+            const extra = [
+              ...(o.deployment !== undefined ? ["--deployment", o.deployment] : []),
+              ...(o.yes ? ["--yes"] : []),
+              ...(o.json ? ["--json"] : []),
+            ];
+            // GH-1014: the child's output is piped, so colour is forced when the stream it will print on asked for it.
+            const childEnv: Env = { ...o.env, PRECEDENT_UPGRADE_FROM: o.cliVersion, ...(colourOn(o.stderr, o.env) ? { FORCE_COLOR: "1" } : {}) };
+            const handoff = await new Promise<{ code: number | null; error: Error | null }>((resolveHandoff) => {
+              let launchError: Error | null = null;
+              // Next's types add a required `NODE_ENV` to `ProcessEnv`, which `Env` does not carry, so the one cast is
+              // needed here and says nothing about the values: they are this environment's own, as everywhere else.
+              const child = spawn(o.nodePath, ["--disable-warning=ExperimentalWarning", result.shim, "upgrade", ...extra], {
+                cwd: o.cwd, env: childEnv as NodeJS.ProcessEnv, stdio: ["ignore", "pipe", "pipe"], shell: false,
+              });
+              child.stdout?.on("data", (chunk: Buffer) => { o.stdout.write(chunk.toString("utf8")); });
+              child.stderr?.on("data", (chunk: Buffer) => { o.stderr.write(chunk.toString("utf8")); });
+              child.once("error", (error: Error) => { launchError = error; resolveHandoff({ code: null, error }); });
+              child.once("close", (code) => { if (!launchError) resolveHandoff({ code, error: null }); });
+            });
+            if (handoff.error) {
+              const message = C124(result.version, handoff.error.message);
+              human.err(message);
+              await log.line("failed", "handoff");
+              emit(false, null, null, null, { code: "handoff", message });
+              return 1;
+            }
+            return handoff.code ?? 1;
+          }
+        } else if (result.kind === "failed" || o.cli === true) {
+          // An attempted update that failed is fatal (criterion 7), and `--cli` is fatal whenever the CLI cannot update.
+          const message = result.kind === "failed" ? result.message : C97(result.reason);
+          human.err(message);
+          await log.line("failed", "cli");
+          emit(false, null, null, null, { code: "cli", message });
+          return 1;
+        } else {
+          // GH-1005 D7/CF1: a plain upgrade keeps going when the registry cannot be read; the recorded shim still names
+          // the installed copy, so the skill, connection and hook refresh below runs as usual.
+          human.err(C99(result.reason));
+          hookCli = cliStateBefore?.shim ?? o.cliPath;
+        }
       }
     }
     if (state.state === "none") {
@@ -1089,7 +1128,7 @@ export async function upgrade(o: UpgradeOptions): Promise<number> {
       const wanted: { kind: PluginKind; rec: PluginRecord; bytes: Buffer }[] = [
         { kind: "server", rec: entry.plugins!.server, bytes: Buffer.from(serverPlugin({ nodePath: o.nodePath, cliPath: hookCli, endpoint: url }), "utf8") },
       ];
-      if (entry.hooks.installed && entry.plugins?.hook && !o.yes) {
+      if (entry.hooks.installed && entry.plugins?.hook) {
         wanted.push({ kind: "hook", rec: entry.plugins.hook, bytes: Buffer.from(hookPlugin({ nodePath: o.nodePath, cliPath: hookCli }), "utf8") });
       }
       for (const want of wanted) {
@@ -1133,7 +1172,7 @@ export async function upgrade(o: UpgradeOptions): Promise<number> {
       if (id === "opencode") {
         const serverFailure = await refreshPlugin("server", entry.plugins!.server, Buffer.from(serverPlugin({ nodePath: o.nodePath, cliPath: hookCli, endpoint: url }), "utf8"), files);
         if (serverFailure) return failed(serverFailure.code, serverFailure.message);
-        if (entry.hooks.installed && entry.plugins?.hook && !o.yes) {
+        if (entry.hooks.installed && entry.plugins?.hook) {
           const hookFailure = await refreshPlugin("hook", entry.plugins.hook, Buffer.from(hookPlugin({ nodePath: o.nodePath, cliPath: hookCli }), "utf8"), files);
           if (hookFailure) return failed(hookFailure.code, hookFailure.message);
         }
@@ -1158,12 +1197,13 @@ export async function upgrade(o: UpgradeOptions): Promise<number> {
         entry.mcp.endpoint = url;
         entry.mcp.scope = entry.scope;
         if (needsWrite) await writeInstallation(config, record);
-        if (entry.hooks.installed && !o.yes) {
+        if (entry.hooks.installed) {
           const result = await runHooksOn({
             env: o.env, stdin: o.stdin, stdout: o.stderr, stderr: o.stderr, cwd: o.cwd, cliVersion: o.cliVersion,
             cliPath: hookCli, nodePath: o.nodePath, now: o.now, platform, assistant: id, file: entry.hooks.file, beforeRename: o.beforeRename,
           });
-          if (result.fileFailed) hooksFailed = true;
+          // GH-1106: any refusal to refresh the hooks fails the run, not only a settings file that could not be used.
+          if (result.exit !== 0) hooksFailed = true;
         }
         continue;
       }
@@ -1186,17 +1226,23 @@ export async function upgrade(o: UpgradeOptions): Promise<number> {
       // GH-1007 (criterion 1): persist this assistant's connection as soon as its `mcp add` succeeded and its fields
       // are set, so a later assistant's failure cannot lose it. The final write below still covers every other case.
       if (needsAdd) await writeInstallation(config, record);
-      if (entry.hooks.installed && !o.yes) {
+      if (entry.hooks.installed) {
         // Every hook line and prompt goes to stderr, so stdout carries only this run's outcomes (settled ruling 3).
         const result = await runHooksOn({
           env: o.env, stdin: o.stdin, stdout: o.stderr, stderr: o.stderr, cwd: o.cwd, cliVersion: o.cliVersion,
           cliPath: hookCli, nodePath: o.nodePath, now: o.now, platform, assistant: id, file: entry.hooks.file, beforeRename: o.beforeRename,
         });
-        if (result.fileFailed) hooksFailed = true;
+        // GH-1106: any refusal to refresh the hooks fails the run, not only a settings file that could not be used.
+        if (result.exit !== 0) hooksFailed = true;
       }
     }
 
     await writeInstallation(config, record);
+    // GH-1105 D2: upgrade never turns hooks on for an assistant the person turned them off for (nor refreshes them),
+    // so it names how to turn them on instead.
+    for (const id of known) {
+      if (!record.assistants[id].hooks.installed) human.progress(C125(ASSISTANT_NAME[id], id));
+    }
     human.outcome(C85(o.cliVersion, bundle.version));
     if (hooksFailed) return failed("hooks", "", 1);
     await log.line("finished");

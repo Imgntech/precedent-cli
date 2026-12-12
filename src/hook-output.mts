@@ -1,6 +1,6 @@
 // The text the three hook moments add to an assistant's context (A10.4 to A10.7), as pure functions over what the
 // caller read: no file, clock or database here. Every cap counts UTF-16 code units of the final text.
-import { C24_FOR, C42, C42_MORE, C43, C44, C45, C46, C46_HIDDEN, C47, C48, C49, C50, C52, C53, C54, C56, C57, C58, C65, C65_DETAIL, C65_RULE, C114, THIS_FOLDER, TYPE_NAME, clean } from "./copy.mjs";
+import { C24_FOR, C42, C42_MORE, C43, C44, C45, C46, C46_HIDDEN, C47, C48, C49, C50, C52, C53, C54, C56, C57, C58, C65, C65_DETAIL, C65_RULE, C65_RULE_DETAIL, C114, THIS_FOLDER, TYPE_NAME, clean } from "./copy.mjs";
 import { dateInWords } from "./dates.mjs";
 import { HEADER_MAX_FOLDERS } from "./limits.mjs";
 import type { LocalWarning } from "./warnings.mjs";
@@ -18,13 +18,13 @@ export type Line = { ref: string; type: string; title: string; detail?: string |
 /**
  * GH-1083: picks one concise inline detail for a matched decision (summary preferred, rationale fallback, skipping
  * values that duplicate the title ignoring case and trailing periods), cut at a code-point boundary to at most `max`
- * UTF-16 code units.
+ * UTF-16 code units. GH-1118: `{ rationale: false }` never uses the rationale, for a session-start Rule line.
  */
-export function detailOf(d: { title: string; summary: string | null; rationale: string | null }, max: number): string | null {
-  const norm = (s: string) => clean(s).trim().replace(/\.+$/, "").toLowerCase();
+export function detailOf(d: { title: string; summary: string | null; rationale: string | null }, max: number, opts: { rationale?: boolean } = {}): string | null {
+  const norm = (s: string) => clean(s).trim().replace(/\.+$/, "").trim().toLowerCase();
   const titleNorm = norm(d.title);
   const summary = d.summary ? clean(d.summary).trim() : "";
-  const rationale = d.rationale ? clean(d.rationale).trim() : "";
+  const rationale = opts.rationale === false ? "" : d.rationale ? clean(d.rationale).trim() : "";
   let candidate = "";
   if (summary && norm(summary) !== titleNorm) candidate = summary;
   else if (rationale && norm(rationale) !== titleNorm) candidate = rationale;
@@ -38,8 +38,14 @@ export function detailOf(d: { title: string; summary: string | null; rationale: 
   return `${cut.trimEnd()}…`;
 }
 
-/** C-65 under a Rules heading. */
-export const ruleLine = (d: Line) => C65_RULE(d.ref, d.title);
+/**
+ * GH-1118: the inline detail of a session-start Rule line: the summary only, never the rationale, so a Rule with an
+ * empty summary (or one that repeats the title) prints its title alone. Prompt and file match lines use `detailOf`.
+ */
+export const sessionDetailOf = (d: { title: string; summary: string | null }, max: number): string | null => detailOf({ title: d.title, summary: d.summary, rationale: null }, max, { rationale: false });
+
+/** C-65 under a Rules heading, with an optional inline detail line for session-start Rules (GH-1102). */
+export const ruleLine = (d: Line) => (d.detail ? C65_RULE_DETAIL(d.ref, d.title, d.detail) : C65_RULE(d.ref, d.title));
 /** C-65 everywhere else, with an inline detail line when present (GH-1083). */
 export const decisionLine = (d: Line) => (d.detail ? C65_DETAIL(d.ref, TYPE_NAME(d.type), d.title, d.detail) : C65(d.ref, TYPE_NAME(d.type), d.title));
 

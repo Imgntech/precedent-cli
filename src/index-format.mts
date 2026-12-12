@@ -83,6 +83,11 @@ export type CliDecided = {
    * read a missing key as []. Never shown or printed (S1.5.1).
    */
   searchHints?: string[];
+  /**
+   * GH-1102: Rules only. When true, the CLI session hook loads this Rule automatically at session start. An older
+   * deployment sends none; read a missing key as false.
+   */
+  alwaysInContext?: boolean;
   /** GH-912: rowHash of the row, its last key. An older deployment sends none. */
   rowHash?: string;
 };
@@ -281,6 +286,7 @@ function decision(value: unknown, path: string, hashed: boolean) {
   refs(d.departsFrom, `${path}.departsFrom`);
   // Before hashOf, so a row with wrong hints fails here whether or not its rowHash matches (settled detail 5).
   if (d.searchHints !== undefined) searchHints(d.searchHints, `${path}.searchHints`);
+  if (d.alwaysInContext !== undefined) boolean(d.alwaysInContext, `${path}.alwaysInContext`);
   if (hashed) hashOf(d, path, true);
 }
 

@@ -3,7 +3,7 @@
 // credentials file that cannot be parsed (GH-854 settled detail 38).
 import {
   C15, C23, C23_ACCESS, C23_FAILURES, C23_NO_COPY, C23_NONE, C23_REFUSED, C24, C24_BOUND_ELSEWHERE, C24_DROPPED, C24_NONE, C24_NOT_FOUND,
-  C25_GONE, C25_OFF, C25_ON, C26, C27, C27_FTS5, C28, C28_NONE, C69, C79, C87, C88, C89, C90, C92, C113, approxTokens,
+  C25_GONE, C25_OFF, C25_ON, C26, C27, C27_FTS5, C28, C28_NONE, C69, C79, C87, C88, C89, C90, C92, C113, C126, approxTokens,
 } from "./copy.mjs";
 import { CredentialsError, readCredentials } from "./credentials.mjs";
 import { followsText } from "./hook-output.mjs";
@@ -37,6 +37,12 @@ export type StatusOptions = {
   stdout: Output;
   stderr: Output;
   cliVersion: string;
+  /**
+   * GH-1108: the Node and CLI paths `hooks on` would write, so `status` can say whether each assistant's hooks are
+   * current. Absent, no comparison is made and `current` is null.
+   */
+  hookCliPath?: string;
+  hookNodePath?: string;
   now?: () => Date;
   platform?: NodeJS.Platform;
   nodeVersion?: string;
@@ -218,7 +224,7 @@ export async function status(o: StatusOptions): Promise<number> {
     const runs = hookRuns(await readLog(cache));
     const fts5 = await (o.fts5 ?? fts5Available)();
     const nodeVersion = o.nodeVersion ?? process.versions.node;
-    const hooks = await hookStates(o.env, installation.record);
+    const hooks = await hookStates(o.env, installation.record, o.hookCliPath && o.hookNodePath ? { cliPath: o.hookCliPath, nodePath: o.hookNodePath } : undefined);
     const promptSearch = await readCliSettings(config);
     const reminders = await olderReminders(o.env, o.cwd ?? process.cwd());
 
@@ -249,7 +255,7 @@ export async function status(o: StatusOptions): Promise<number> {
           rulesTotal: figures.total, rulesAtStart: figures.atStart, rulesWithFirstPrompt: figures.total - figures.atStart,
           chars: figures.text.length, approxTokens: approxTokens(figures.text.length),
         },
-        hooks: hooks.map(({ assistant, file, on, events, nodePathExists, cliPathExists }) => ({ assistant, file, on, events, nodePathExists, cliPathExists })),
+        hooks: hooks.map(({ assistant, file, on, events, nodePathExists, cliPathExists, current }) => ({ assistant, file, on, events, nodePathExists, cliPathExists, current })),
         promptSearch: { state: promptSearch.promptSearch, source: promptSearch.source },
         projectReminders: reminders,
         hookRuns: runs,
@@ -286,8 +292,12 @@ export async function status(o: StatusOptions): Promise<number> {
     for (const h of hooks) {
       if (!h.folderExists) continue;
       const name = ASSISTANT_NAME[h.assistant];
+      // GH-1108: hooks that are on but are not what this CLI would write take the attention role, as other
+      // not-current lines do, and say which command refreshes them.
       if (!h.on) out(C25_OFF(name));
-      else out(h.nodePathExists && h.cliPathExists ? C25_ON(name, h.file) : `${C25_ON(name, h.file)} ${C25_GONE}`);
+      else if (!h.nodePathExists || !h.cliPathExists) out(`${C25_ON(name, h.file)} ${C25_GONE}`);
+      else if (h.current === false) out(C126(name, h.file), true);
+      else out(C25_ON(name, h.file));
     }
     // GH-991: straight after the hook lines, before any C-26 line.
     out(promptSearchStatusLine(promptSearch, config));

@@ -46,9 +46,9 @@ export type SetupOptions = {
   scope?: string;
   /** --deployment, used only when there is no .precedent.json. */
   deployment?: string;
-  /** --no-hooks: never offer hooks. */
+  /** --no-hooks: leave hooks off. */
   noHooks?: boolean;
-  /** --yes: accept the plan, and never install hooks. */
+  /** --yes: accept the plan without asking. */
   yes?: boolean;
   /** --json: one object on stdout, every human line on stderr. */
   json?: boolean;
@@ -188,7 +188,9 @@ async function run(o: SetupOptions, log: CommandLog, platform: NodeJS.Platform):
     if (chosen.length === 0) return failed("assistant", C77(folders, binaries), 1);
   }
 
-  const withHooks = !o.yes && !o.noHooks;
+  // GH-1105 D4: re-running setup turns hooks on for the chosen assistants, whatever an earlier `hooks off` did, unless
+  // --no-hooks is given. Confirming the plan (or --yes) is the consent for them (D3).
+  const withHooks = !o.noHooks;
   const ourUrl = mcpUrl(deployment);
 
   // GH-1015 items 3, 4 and 7: the interactive flow opens, asks the scope and the assistants, and prints the plan with
@@ -402,8 +404,8 @@ async function run(o: SetupOptions, log: CommandLog, platform: NodeJS.Platform):
     }
   }
 
-  // 7. Offer hooks once per chosen assistant, after the project steps and after the install; the run offers them
-  // whether or not there is a project file (settled ruling 3). Every hook line and prompt goes to stderr.
+  // 7. Turn hooks on for each chosen assistant, after the project steps and after the install; the run turns them on
+  // whether or not there is a project file (settled ruling 3). Every hook line goes to stderr.
   let hooksFailed = false;
   if (withHooks) {
     for (const id of chosen) {

@@ -12,10 +12,10 @@ import { C111, C112, C51, C55, C55_HIDDEN, C56_ITEM, C59, C60, C61, TYPE_NAME } 
 import { CredentialsError, readCredentials } from "./credentials.mjs";
 import { dateInWords } from "./dates.mjs";
 import {
-  HOOK_REF, detailOf, fileText, promptPart, rulesOnlyBlock, sessionBlock, sessionHeader, type FileArea, type Line, type SessionBlock,
+  HOOK_REF, detailOf, fileText, promptPart, rulesOnlyBlock, sessionBlock, sessionDetailOf, sessionHeader, type FileArea, type Line, type SessionBlock,
 } from "./hook-output.mjs";
 import * as LIMITS from "./limits.mjs";
-import { compareRefs, decisionInAreas, decisionsByRefs, departsFromRefs, fts5Available, inForce, rulesIn, type CopyDecision, type LocalCopy } from "./local-copy.mjs";
+import { compareRefs, decisionInAreas, decisionsByRefs, departsFromRefs, fts5Available, inForce, rulesIn, sessionRulesIn, type CopyDecision, type LocalCopy } from "./local-copy.mjs";
 import { lockHeld } from "./lock.mjs";
 import { appendLog, profileTag, type LogLine } from "./log.mjs";
 import { cacheDir, configDir, syncLockPath, type Env } from "./paths.mjs";
@@ -444,6 +444,8 @@ async function syncedOn(repo: Repository, now: Date): Promise<string> {
 
 const asLine = (d: CopyDecision): Line => ({ ref: d.ref, type: d.type, title: d.title });
 const asDetailedLine = (d: CopyDecision, max: number): Line => ({ ref: d.ref, type: d.type, title: d.title, detail: detailOf(d, max) });
+// GH-1118: a session-start Rule line carries the summary only, never the rationale.
+const asSessionLine = (d: CopyDecision, max: number): Line => ({ ref: d.ref, type: d.type, title: d.title, detail: sessionDetailOf(d, max) });
 const printable = (d: CopyDecision) => HOOK_REF.test(d.ref);
 
 /** GH-1071: the character cap one assistant's context allows, under Claude Code's hook cap and Codex's token cap. */
@@ -472,7 +474,9 @@ function block(ctx: Ctx, max: number): Blocked {
   const { repo, view, today, limits } = ctx;
   const copy = repo.copy!;
   const header = sessionHeader(repo.areasForAllFiles.map((a) => a.name), repo.folders, ctx.syncedOn);
-  const rules = rulesIn(copy, repo.areasForAllFiles.map((a) => a.id), today).filter(printable);
+  // GH-1102: only Rules set to load "Every session" load at session start, with concise inline detail (GH-1118: the
+  // summary only, never the rationale).
+  const rules = sessionRulesIn(copy, repo.areasForAllFiles.map((a) => a.id), today).filter(printable);
   const unshown = rules.filter((d) => !wasShown(view, d.id, d.revisionNo));
   const byRef = new Map(unshown.map((d) => [d.ref, d]));
   const shownOf = (b: SessionBlock) => (b ? b.rules.map((l) => ({ id: byRef.get(l.ref)!.id, revisionNo: byRef.get(l.ref)!.revisionNo })) : []);
@@ -481,8 +485,9 @@ function block(ctx: Ctx, max: number): Blocked {
     const loaded = rules.length - unshown.length + printed;
     return { block: b, changes, total: rules.length, printed, loaded };
   };
+  const detailed = unshown.map((d) => asSessionLine(d, limits.MATCH_DETAIL_MAX_CHARS));
   if (view.blockShown) {
-    const b = rulesOnlyBlock({ header, closing: C51, max, unshown: unshown.map(asLine) });
+    const b = rulesOnlyBlock({ header, closing: C51, max, unshown: detailed });
     return done(b, { shown: shownOf(b) });
   }
   const notices: { notice: Notice; text: string }[] = [];
@@ -493,7 +498,7 @@ function block(ctx: Ctx, max: number): Blocked {
     header, closing: C51, max,
     notices: notices.map((n) => n.text),
     warnings: warnings.warnings.length ? { list: warnings.warnings, omitted: warnings.omitted } : null,
-    rules: { unshown: unshown.map(asLine), total: rules.length },
+    rules: { unshown: detailed, total: rules.length },
   });
   return done(b, { blockShown: Boolean(b), notices: b ? notices.slice(0, b.notices).map((n) => n.notice) : [], shown: shownOf(b) });
 }

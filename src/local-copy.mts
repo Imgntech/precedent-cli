@@ -15,9 +15,10 @@ export const COPY_FILE = "index.db";
  * `user_version` of a local copy this CLI reads. A copy with another value counts as missing, so the next sync
  * downloads in full. 2 added `vocabulary` (GH-911); 3 added each row's `row_hash` and `bucket`, and the meta keys
  * `bucket_count`, `full_synced_at` and `head` a changes-only sync reads (GH-912); 4 added each decided row's search hints:
- * `decision_hints.search_hints`, `decision_text.hint_terms`, and their words in `vocabulary` as known only (GH-916).
+ * `decision_hints.search_hints`, `decision_text.hint_terms`, and their words in `vocabulary` as known only (GH-916);
+ * 5 added `decisions.always_in_context` for session-start Rule delivery (GH-1102).
  */
-export const COPY_VERSION = 4;
+export const COPY_VERSION = 5;
 
 /**
  * The full-text table of A6.1, with GH-916's `hint_terms`: the stems of a decided row's search hints, which no output
@@ -56,6 +57,7 @@ create table decisions (
   review_open integer not null default 0,
   revision_no integer,
   superseded_by_ref text,
+  always_in_context integer not null default 0,
   row_hash text,
   bucket integer
 );
@@ -195,7 +197,7 @@ const hintWords = (stored: string | null): Words => indexWords(stored === null ?
  */
 function insertRows(db: Db, rows: Iterable<CliDecision>, rowid: number, bucketCount: number | undefined, vocabulary: Map<string, { stem: string; own: number; known: number }>): number {
   const decision = db.prepare(`insert into decisions (rowid, id, ref, ref_no, type, status, title, summary, summary_truncated, rationale,
-    rationale_truncated, effective_date, review_at, review_open, revision_no, superseded_by_ref, row_hash, bucket) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    rationale_truncated, effective_date, review_at, review_open, revision_no, superseded_by_ref, always_in_context, row_hash, bucket) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const storeHints = db.prepare("insert into decision_hints (rowid, search_hints) values (?, ?)");
   const tag = db.prepare("insert into decision_areas (decision_id, area_id) values (?, ?)");
   const link = db.prepare("insert into decision_links (from_id, kind, to_ref) values (?, ?, ?)");
@@ -206,7 +208,7 @@ function insertRows(db: Db, rows: Iterable<CliDecision>, rowid: number, bucketCo
     const bucket = bucketCount === undefined ? null : bucketOf(d.id, bucketCount);
     if (d.status === "decided") {
       const hints = storedHints(d.searchHints);
-      decision.run(rowid, d.id, d.ref, refNo(d.ref), d.type, d.status, d.title, d.summary, flag(d.summaryTruncated), d.rationale, flag(d.rationaleTruncated), d.effectiveDate, d.reviewAt, flag(d.reviewOpen), d.revisionNo, null, hash, bucket);
+      decision.run(rowid, d.id, d.ref, refNo(d.ref), d.type, d.status, d.title, d.summary, flag(d.summaryTruncated), d.rationale, flag(d.rationaleTruncated), d.effectiveDate, d.reviewAt, flag(d.reviewOpen), d.revisionNo, null, flag(Boolean(d.alwaysInContext)), hash, bucket);
       if (hints !== null) storeHints.run(rowid, hints);
       for (const a of d.areaIds) tag.run(d.id, a);
       for (const ref of d.dependsOn) link.run(d.id, "depends_on", ref);
@@ -216,7 +218,7 @@ function insertRows(db: Db, rows: Iterable<CliDecision>, rowid: number, bucketCo
       text.run(rowid, stems(fields[0]), stems(fields[1]), stems(fields[2]), stems(hinted));
       countWords(vocabulary, fields, true, 1, [hinted]);
     } else {
-      decision.run(rowid, d.id, d.ref, refNo(d.ref), d.type, d.status, d.title, null, 0, null, 0, null, null, 0, null, d.supersededByRef, hash, bucket);
+      decision.run(rowid, d.id, d.ref, refNo(d.ref), d.type, d.status, d.title, null, 0, null, 0, null, null, 0, null, d.supersededByRef, 0, hash, bucket);
       countWords(vocabulary, rowFields(false, d.title, null, null), false, 1);
     }
   }
@@ -536,6 +538,8 @@ export type CopyDecision = {
   /** 0 for a row that is not decided (settled detail 21). */
   revisionNo: number;
   supersededByRef: string | null;
+  /** GH-1102: Rules only. True when the Rule is set to load Every session. */
+  alwaysInContext: boolean;
 };
 
 /** An open local copy, read-only. The caller closes it. */
@@ -611,12 +615,12 @@ export async function openLocalCopy(dir: string): Promise<LocalCopy | null> {
 type RawDecision = {
   rowid: number; id: string; ref: string; type: string; status: string; title: string; summary: string | null; summary_truncated: number;
   rationale: string | null; rationale_truncated: number; effective_date: string | null; review_at: string | null; review_open: number;
-  revision_no: number | null; superseded_by_ref: string | null;
+  revision_no: number | null; superseded_by_ref: string | null; always_in_context: number;
 };
 
 /** Every column a reader may print. Search hints are in decision_hints, which no reader selects (GH-916, S1.5.1). */
 export const DECISION_COLUMNS = `d.rowid as rowid, d.id, d.ref, d.type, d.status, d.title, d.summary, d.summary_truncated, d.rationale,
-  d.rationale_truncated, d.effective_date, d.review_at, d.review_open, d.revision_no, d.superseded_by_ref`;
+  d.rationale_truncated, d.effective_date, d.review_at, d.review_open, d.revision_no, d.superseded_by_ref, d.always_in_context`;
 
 /** A `decisions` row selected with DECISION_COLUMNS, typed. */
 export function toDecision(r: unknown): CopyDecision {
@@ -625,7 +629,7 @@ export function toDecision(r: unknown): CopyDecision {
     rowid: Number(d.rowid), id: d.id, ref: d.ref, type: d.type, status: d.status, title: d.title, summary: d.summary,
     summaryTruncated: d.summary_truncated === 1, rationale: d.rationale, rationaleTruncated: d.rationale_truncated === 1,
     effectiveDate: d.effective_date, reviewAt: d.review_at, reviewOpen: d.review_open === 1, revisionNo: d.revision_no ?? 0,
-    supersededByRef: d.superseded_by_ref,
+    supersededByRef: d.superseded_by_ref, alwaysInContext: d.always_in_context === 1,
   };
 }
 
@@ -670,12 +674,22 @@ export function decisionInAreas(copy: LocalCopy, decisionId: string, areaIds: st
   return row !== undefined;
 }
 
-/** The in-force Rules tagged with any of `areaIds`, in ref order. */
-export function rulesIn(copy: LocalCopy, areaIds: string[], today: string): CopyDecision[] {
+function rulesQuery(copy: LocalCopy, areaIds: string[], today: string, alwaysInContextOnly: boolean): CopyDecision[] {
   if (areaIds.length === 0) return [];
+  const filter = alwaysInContextOnly ? " and d.always_in_context = 1" : "";
   const rows = copy.db.prepare(`select distinct ${DECISION_COLUMNS} from decisions d join decision_areas a on a.decision_id = d.id
-    where d.type = 'rule' and ${IN_FORCE_SQL} and lower(a.area_id) in (select lower(value) from json_each(:areas))`).all({ today, areas: JSON.stringify(areaIds) });
+    where d.type = 'rule'${filter} and ${IN_FORCE_SQL} and lower(a.area_id) in (select lower(value) from json_each(:areas))`).all({ today, areas: JSON.stringify(areaIds) });
   return rows.map(toDecision).sort((a, b) => compareRefs(a.ref, b.ref));
+}
+
+/** The in-force Rules tagged with any of `areaIds`, in ref order (folder-mapped Areas in file hook). */
+export function rulesIn(copy: LocalCopy, areaIds: string[], today: string): CopyDecision[] {
+  return rulesQuery(copy, areaIds, today, false);
+}
+
+/** GH-1102: in-force Rules set to load Every session tagged with any of `areaIds`, in ref order. */
+export function sessionRulesIn(copy: LocalCopy, areaIds: string[], today: string): CopyDecision[] {
+  return rulesQuery(copy, areaIds, today, true);
 }
 
 /** A repository's record in the copy: its status, and its Areas with their globs (null for all files), by position. */

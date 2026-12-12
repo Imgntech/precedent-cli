@@ -11,7 +11,7 @@ process.emitWarning = function (this: unknown, warning: string | Error, ...rest:
   return (emitWarning as (...args: unknown[]) => void).call(process, warning, ...rest);
 } as typeof process.emitWarning;
 
-// The precedent command (A1.5): argument parsing and dispatch. Commands are loaded on demand, after the compile cache
+// The precedent command (A1.5): argument parsing and dispatch. Commands are loaded lazily, after the compile cache
 // is on, so each run compiles only what it uses.
 import { readFileSync, realpathSync } from "node:fs";
 import { basename } from "node:path";
@@ -181,7 +181,7 @@ export async function main(argv: string[], io: MainIo): Promise<number> {
     return hooksOff({ ...common, assistant: parsed.values.assistant as string | undefined });
   }
   if (command === "hooks on" || command === "setup" || command === "upgrade" || command === "uninstall") {
-    // A string stdin (a test's) is never a terminal, so hooks on refuses with C-37 as it should.
+    // A string stdin (a test's) is never a terminal.
     const stdin = typeof io.stdin === "string" ? Readable.from([io.stdin]) : io.stdin ?? process.stdin;
     // Settled detail 29: the entries name the real paths of this file and of node; nothing typed can set them.
     // GH-1005 item 3: when `setup` installed a copy, every entry names that copy rather than this process's path.
@@ -260,7 +260,13 @@ export async function main(argv: string[], io: MainIo): Promise<number> {
     return 2;
   }
   const { status } = await import("./status.mjs");
-  return status({ ...common, json: parsed.values.json === true, verify: parsed.values.verify === true, nodeVersion, cwd });
+  // GH-1108: the same Node and CLI paths the hooks commands use, so status can say whether the hooks are current.
+  const self = await import("./self.mjs");
+  const hooks = {
+    hookCliPath: await self.preferredEntry(io.env, process.platform, realpathSync(fileURLToPath(import.meta.url))),
+    hookNodePath: realpathSync(process.execPath),
+  };
+  return status({ ...common, ...hooks, json: parsed.values.json === true, verify: parsed.values.verify === true, nodeVersion, cwd });
 }
 
 function isEntry(): boolean {

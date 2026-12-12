@@ -1,9 +1,9 @@
 // precedent hooks on and hooks off (A11, as GH-855's settled details change it, and as GH-1049 follows setup's scope).
 // Precedent's entries go in the file the installation record names for each assistant: the person's own Claude Code
 // and Codex settings in user scope, or the repository's own `.claude/settings.local.json` or `.codex/hooks.json` in
-// project scope. They are written only after a yes typed in a terminal, and are recognised by their command shape
-// (A11.3), so that hooks off never removes another tool's hooks. A repository's other settings files are only read, to
-// report an older reminder (A11.6), and never written.
+// project scope. They are written straight away, without a question or a terminal, and are recognised by their command
+// shape (A11.3), so that hooks off never removes another tool's hooks. A repository's other settings files are only
+// read, to report an older reminder (A11.6), and never written.
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { link, lstat, mkdir, open, readFile, realpath, rename, rm, stat } from "node:fs/promises";
@@ -11,7 +11,7 @@ import { basename, dirname, join, resolve, win32 } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { ASSISTANTS, ASSISTANT_NAME, configFolder, foundAssistants, hookPluginPath, isAssistant, settingsPath, type Assistant, type Scope } from "./assistants.mjs";
 import {
-  C25_ON, C26, C35, C35A, C36, C37, C38, C39, C40, C40_NONE, C62, C63D, C63E, C63F, C63I, C66, C80, C81, C81_FILE, C82, C108, C110,
+  C25_ON, C26, C36, C39, C40, C40_NONE, C62, C63D, C63E, C63F, C63I, C66, C80, C81, C81_FILE, C82, C108, C110,
   HOOK_STATUS_MESSAGE,
 } from "./copy.mjs";
 import { readInstallation, writeInstallation, type AssistantRecord, type Installation } from "./installation.mjs";
@@ -22,7 +22,7 @@ import { hookPlugin, pluginKind, pluginPaths } from "./plugin.mjs";
 import { findProjectFile, realPath } from "./repository.mjs";
 import { shimPath } from "./self.mjs";
 import { colourOn, line as styleLine, type LineKind } from "./style.mjs";
-import { ask, isTty, type Output } from "./terminal.mjs";
+import { type Output } from "./terminal.mjs";
 import { sha256, writeFileAtomic } from "./write-file.mjs";
 
 // GH-1002: the assistant differences moved to `assistants.mts`; these four are re-exported so `setup.mts` and
@@ -569,6 +569,11 @@ export type HookState = {
   events: string[];
   nodePathExists: boolean | null;
   cliPathExists: boolean | null;
+  /**
+   * GH-1108: whether the file's handlers are exactly what `hooks on` writes for the expected Node and CLI paths;
+   * null when the hooks are off, or when the caller gave no expected paths to compare with.
+   */
+  current: boolean | null;
   /** Whether the assistant's config folder exists: `status` prints a C-25 line only then (settled detail 24). */
   folderExists: boolean;
 };
@@ -643,24 +648,28 @@ const pathExists = (path: string | null) => (path ? stat(path).then(() => true, 
  * gone, and null when hooks are off. A file that cannot be read or parsed is off; a malformed group in one that parses
  * is skipped. For OpenCode `file` is the hook plugin, `events` is its one moment, and the paths come from the file's
  * own constants (settled 7). `record` is the installation record, which tells OpenCode where its plugin is.
+ * GH-1108: `expected` gives the Node and CLI paths `hooks on` would write, so `current` says whether the file is what
+ * this CLI would write; without it, `current` is null and nothing is compared.
  */
-export async function hookStates(env: Env, record?: Installation | null): Promise<HookState[]> {
+export async function hookStates(env: Env, record?: Installation | null, expected?: { nodePath: string; cliPath: string; platform?: NodeJS.Platform }): Promise<HookState[]> {
+  const platform = expected?.platform ?? process.platform;
   return Promise.all(ASSISTANTS.map(async (assistant): Promise<HookState> => {
     if (assistant === "opencode") {
       const entry = record?.assistants["opencode"];
       const file = entry ? opencodeHookPath(env, entry) : hookPluginPath("opencode", env, "", "user");
       const folderExists = await isDirectory(configFolder(assistant, env));
-      const off: HookState = { assistant, file, on: false, events: [], nodePathExists: null, cliPathExists: null, folderExists };
+      const off: HookState = { assistant, file, on: false, events: [], nodePathExists: null, cliPathExists: null, current: null, folderExists };
       const text = await readFile(file, "utf8").catch(() => null);
       if (text === null || pluginKind(text) !== "hook") return off;
       const paths = pluginPaths(text);
-      return { ...off, on: true, events: ["UserPromptSubmit"], nodePathExists: paths ? await pathExists(paths.node) : null, cliPathExists: paths ? await pathExists(paths.cli) : null };
+      const current = expected ? text === hookPlugin({ nodePath: expected.nodePath, cliPath: expected.cliPath }) : null;
+      return { ...off, on: true, events: ["UserPromptSubmit"], nodePathExists: paths ? await pathExists(paths.node) : null, cliPathExists: paths ? await pathExists(paths.cli) : null, current };
     }
     // GH-1049: a recorded assistant keeps its hooks in the file the record names, which is the project file for a
     // project install; without a record, or an entry for this assistant, the user settings file is used as before.
     const file = record?.assistants[assistant]?.hooks.file ?? settingsPath(assistant, env);
     const folderExists = await isDirectory(configFolder(assistant, env));
-    const off: HookState = { assistant, file, on: false, events: [], nodePathExists: null, cliPathExists: null, folderExists };
+    const off: HookState = { assistant, file, on: false, events: [], nodePathExists: null, cliPathExists: null, current: null, folderExists };
     // Any file that parses: the handlers of its well-formed groups count, even when writing would refuse the file.
     // parseFile checks for a regular file first, so a FIFO or a folder at the path never blocks status.
     const value = await parseFile(file, Infinity);
@@ -671,7 +680,8 @@ export async function hookStates(env: Env, record?: Installation | null): Promis
     const paths = found.map((f) => handlerPaths(assistant, f.handler));
     const nodes = await Promise.all(paths.map((p) => pathExists(p.node)));
     const clis = await Promise.all(paths.map((p) => pathExists(p.cli)));
-    return { ...off, on: true, events, nodePathExists: nodes.every(Boolean), cliPathExists: clis.every(Boolean) };
+    const current = expected ? upToDate(assistant, value as Json, expected.nodePath, expected.cliPath, platform) : null;
+    return { ...off, on: true, events, nodePathExists: nodes.every(Boolean), cliPathExists: clis.every(Boolean), current };
   }));
 }
 
@@ -682,6 +692,7 @@ const rank = (event: string) => (EVENT_ORDER.includes(event) ? EVENT_ORDER.index
 
 export type HooksOnOptions = {
   env: Env;
+  /** GH-1107: hooks on asks nothing, so this is never read; callers keep passing it. */
   stdin: NodeJS.ReadableStream;
   stdout: Output;
   stderr: Output;
@@ -827,9 +838,6 @@ export async function runHooksOn(o: HooksOnOptions): Promise<HooksOnResult> {
   const record = recordState.state === "ok" ? recordState.record : null;
   for (const file of reminderFiles(await olderReminders(o.env, o.cwd))) out(C26(file));
 
-  const terminal = isTty(o.stdin) && isTty(o.stdout);
-  let introduced = false;
-  let toldNoTerminal = false;
   let exit = 0;
   let fileFailed = false;
   const fail = (code: number, file = false) => {
@@ -840,6 +848,23 @@ export async function runHooksOn(o: HooksOnOptions): Promise<HooksOnResult> {
     const name = ASSISTANT_NAME[assistant];
     const line: Line = (outcome, code) => log.line(outcome, code, undefined, { assistant });
     const report: Report = { out: (text) => out(text, "outcome"), err, line, logFile: logPath(cache) };
+    /**
+     * GH-1107: the record says this assistant's hooks are on once its file was written or was already current. The
+     * record is the file runHooksOn read, so a record write failure is reported as OpenCode's is.
+     */
+    const saveHooksOn = async (): Promise<boolean> => {
+      const entry = record?.assistants[assistant];
+      if (!record || !entry || entry.hooks.installed) return true;
+      entry.hooks.installed = true;
+      try {
+        await writeInstallation(configDir(o.env, platform), record);
+        return true;
+      } catch {
+        err(C62(logPath(cache)));
+        await line("error", "record");
+        return false;
+      }
+    };
     if (assistant === "opencode") {
       // GH-1003 settled 5: without a record there is nowhere to place the hook. An explicit --assistant refuses;
       // a bare run reports it and goes on with the other assistants.
@@ -874,16 +899,6 @@ export async function runHooksOn(o: HooksOnOptions): Promise<HooksOnResult> {
         continue;
       }
       if (hookFile.state === "refused") { err(hookFile.message); await line("invalid_file"); fail(1, true); continue; }
-      if (!terminal) {
-        if (!toldNoTerminal) err(C37);
-        toldNoTerminal = true;
-        await line("refused", "no_tty");
-        fail(8);
-        continue;
-      }
-      if (!introduced) o.stdout.write(`${styleLine("progress", C35A("opencode", found.entry.scope, path), outOn)}\n\n`);
-      introduced = true;
-      if (!(await ask(C35(name, path), { stdin: o.stdin, output: o.stdout }))) { err(C38); await line("declined"); fail(8); continue; }
       const written = await writeOpencodeHook(path, bytes, hookFile, recordedHash);
       if (!written.ok) { err(written.message); await line("invalid_file"); fail(1, true); continue; }
       if (!(await save(sha256(bytes)))) { await rm(path, { force: true }).catch(() => undefined); fail(1, true); continue; }
@@ -903,34 +918,21 @@ export async function runHooksOn(o: HooksOnOptions): Promise<HooksOnResult> {
     try {
       const read = await readSettings(given, assistant);
       if (!read || upToDate(assistant, read.value, o.nodePath, o.cliPath, platform)) {
-        if (await reportWrite(read ? "nothing" : "unusable", given, written, report)) fail(1, true);
+        if (await reportWrite(read ? "nothing" : "unusable", given, written, report)) { fail(1, true); continue; }
+        if (!(await saveHooksOn())) { fail(1, true); continue; }
         continue;
       }
-      if (!terminal) {
-        if (!toldNoTerminal) err(C37);
-        toldNoTerminal = true;
-        await line("refused", "no_tty");
-        fail(8);
-        continue;
-      }
-      if (!introduced) o.stdout.write(`${styleLine("progress", C35A(assistant, scope, given), outOn)}\n\n`);
-      introduced = true;
       // GH-1049: when this writes a project file and the user file also holds Precedent's handlers, C-108 warns before
-      // the question and, on yes, the handlers are removed from the user file after the write so they do not run twice.
+      // the write, and the handlers are removed from the user file after it, so they do not run twice.
       const alsoUser = given !== userFile && precedentHandlers(assistant, await parseFile(userFile, Infinity)).length > 0;
       if (alsoUser) out(C108(name, userFile));
-      if (!(await ask(C35(name, given), { stdin: o.stdin, output: o.stdout }))) {
-        err(C38);
-        await line("declined");
-        fail(8);
-        continue;
-      }
       const change = (v: Json) => (upToDate(assistant, v, o.nodePath, o.cliPath, platform) ? null : withPrecedent(assistant, withoutPrecedent(assistant, v).value, o.nodePath, o.cliPath, platform));
       const result = await attempt(() => commit(given, assistant, read, change, { backup: true, beforeRename: o.beforeRename }));
       if (await reportWrite(result, given, written, report)) { fail(1, true); continue; }
+      if (!(await saveHooksOn())) { fail(1, true); continue; }
       // GH-1049: a project hook file holds this computer's paths, so setup's hint to keep it out of commits is printed.
       if (projectRoot && await notIgnored(projectRoot, given)) out(C110(given));
-      // GH-1049: on yes, the handlers are removed from the user file after the project file is written, so they do not
+      // GH-1049: the handlers are removed from the user file after the project file is written, so they do not
       // run twice. It reports through the same routine hooks off uses; its own line (C-66 above) already showed.
       if (alsoUser) {
         const removal = await removePrecedentHooks(assistant, userFile, o.beforeRename);
@@ -1003,9 +1005,23 @@ export async function hooksOff(o: HooksOffOptions): Promise<number> {
       await line("written");
       continue;
     }
-    const given = o.file ?? record?.assistants[assistant]?.hooks.file ?? settingsPath(assistant, o.env);
+    const report: Report = { out: (text) => out(text, "outcome"), err, line, logFile: logPath(cache) };
+    const entry = record?.assistants[assistant];
+    const given = o.file ?? entry?.hooks.file ?? settingsPath(assistant, o.env);
     const result = await removePrecedentHooks(assistant, given, o.beforeRename);
-    if (await reportWrite(result, given, { written: [C40(given)], nothing: C40_NONE(given) }, { out: (text) => out(text, "outcome"), err, line, logFile: logPath(cache) })) exit ||= 1;
+    if (await reportWrite(result, given, { written: [C40(given)], nothing: C40_NONE(given) }, report)) { exit ||= 1; continue; }
+    // GH-1107: the record says this assistant's hooks are off once its file was written or was already clear, so a
+    // later upgrade leaves them off.
+    if (entry?.hooks.installed) {
+      entry.hooks.installed = false;
+      try {
+        await writeInstallation(configDir(o.env, platform), record!);
+      } catch {
+        err(C62(logPath(cache)));
+        await line("error", "record");
+        exit ||= 1;
+      }
+    }
   }
   return exit;
 }
