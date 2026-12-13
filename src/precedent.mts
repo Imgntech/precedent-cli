@@ -48,7 +48,7 @@ const OPTIONS: Record<Command, Record<string, OptionType>> = {
   "sign-out": { workspace: "string" },
   status: { json: "boolean", verify: "boolean" },
   sync: { full: "boolean" },
-  search: { all: "boolean", json: "boolean" },
+  search: { all: "boolean", json: "boolean", tag: "strings" },
   show: { json: "boolean" },
   check: { staged: "boolean", base: "string", json: "boolean" },
   setup: { assistant: "strings", scope: "string", deployment: "string", "no-hooks": "boolean", yes: "boolean", json: "boolean" },
@@ -224,7 +224,7 @@ export async function main(argv: string[], io: MainIo): Promise<number> {
   }
   if (command === "search") {
     const { search } = await import("./search.mjs");
-    return search({ ...common, words: parsed.words, all: parsed.values.all === true, json: parsed.values.json === true, cwd });
+    return search({ ...common, words: parsed.words, all: parsed.values.all === true, json: parsed.values.json === true, tags: parsed.values.tag as string[] | undefined, cwd });
   }
   if (command === "show") {
     const { show } = await import("./search.mjs");

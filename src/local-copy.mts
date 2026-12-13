@@ -16,16 +16,18 @@ export const COPY_FILE = "index.db";
  * downloads in full. 2 added `vocabulary` (GH-911); 3 added each row's `row_hash` and `bucket`, and the meta keys
  * `bucket_count`, `full_synced_at` and `head` a changes-only sync reads (GH-912); 4 added each decided row's search hints:
  * `decision_hints.search_hints`, `decision_text.hint_terms`, and their words in `vocabulary` as known only (GH-916);
- * 5 added `decisions.always_in_context` for session-start Rule delivery (GH-1102).
+ * 5 added `decisions.always_in_context` for session-start Rule delivery (GH-1102); 6 added each decided row's Tags:
+ * `decision_tags`, `decision_text.tag_terms`, and their words in `vocabulary` as own text (GH-1139).
  */
-export const COPY_VERSION = 5;
+export const COPY_VERSION = 6;
 
 /**
- * The full-text table of A6.1, with GH-916's `hint_terms`: the stems of a decided row's search hints, which no output
- * reads. `fts5Available` creates it in memory to learn whether this Node's SQLite has FTS5.
+ * The full-text table of A6.1, with GH-916's `hint_terms` and GH-1139's `tag_terms`: the stems of a decided row's search
+ * hints, which no output reads, and the stems of its Tags, which are own text. `fts5Available` creates it in memory to
+ * learn whether this Node's SQLite has FTS5.
  */
 const DECISION_TEXT = `create virtual table decision_text using fts5 (
-  title_terms, summary_terms, rationale_terms, hint_terms,
+  title_terms, summary_terms, rationale_terms, tag_terms, hint_terms,
   tokenize = 'unicode61 remove_diacritics 2'
 )`;
 
@@ -71,6 +73,10 @@ create table decision_hints (rowid integer primary key, search_hints text not nu
 
 create table decision_areas (decision_id text not null, area_id text not null, primary key (decision_id, area_id)) without rowid;
 create index decision_areas_area on decision_areas (area_id);
+
+-- GH-1139: a decided row's Tags, as received, sorted. The tag index answers a --tag filter without reading decisions.
+create table decision_tags (decision_id text not null, tag text not null, primary key (decision_id, tag)) without rowid;
+create index decision_tags_tag on decision_tags (tag);
 
 create table decision_links (from_id text not null, kind text not null check (kind in ('depends_on','departs_from')), to_ref text not null,
   primary key (from_id, kind, to_ref)) without rowid;
@@ -153,8 +159,8 @@ type Db = import("node:sqlite").DatabaseSync;
 type Words = { word: string; stem: string }[];
 
 /**
- * GH-911 S6.3: every distinct word of a row's own text once per row. own_rows counts decided rows (title, summary
- * and rationale), the only targets of a correction; known_rows counts every row, a row that is not decided by its title.
+ * GH-911 S6.3: every distinct word of a row's own text once per row. own_rows counts decided rows (title, summary,
+ * rationale and Tags), the only targets of a correction; known_rows counts every row, a row that is not decided by its title.
  * `knownOnly` (GH-916 settled detail 6) holds a decided row's search hints, counted after `fields` in the same set, so a
  * word only in hints adds to known_rows alone and is never a target, and a word in both counts the row once.
  * `by` is 1 to count a row in and -1 to count it out (GH-912 settled detail 18), so a delta changes the counts exactly
@@ -180,9 +186,9 @@ function countWords(vocabulary: Map<string, { stem: string; own: number; known: 
 
 const stems = (words: { stem: string }[]) => words.map((w) => w.stem).join(" ");
 
-/** The fields a row's words are counted from: a decided row's title, summary and rationale, any other row's title. */
-const rowFields = (decided: boolean, title: string, summary: string | null, rationale: string | null): Words[] =>
-  decided ? [indexWords(title), indexWords(summary ?? ""), indexWords(rationale ?? "")] : [indexWords(title)];
+/** The fields a row's words are counted from: a decided row's title, summary, rationale and Tags, any other row's title. */
+const rowFields = (decided: boolean, title: string, summary: string | null, rationale: string | null, tags: readonly string[] = []): Words[] =>
+  decided ? [indexWords(title), indexWords(summary ?? ""), indexWords(rationale ?? ""), indexWords(tags.join(" "))] : [indexWords(title)];
 
 /**
  * GH-916 settled details 5 and 6: a decided row's search hints as stored, the items joined by a line break or null for
@@ -199,23 +205,28 @@ function insertRows(db: Db, rows: Iterable<CliDecision>, rowid: number, bucketCo
   const decision = db.prepare(`insert into decisions (rowid, id, ref, ref_no, type, status, title, summary, summary_truncated, rationale,
     rationale_truncated, effective_date, review_at, review_open, revision_no, superseded_by_ref, always_in_context, row_hash, bucket) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const storeHints = db.prepare("insert into decision_hints (rowid, search_hints) values (?, ?)");
-  const tag = db.prepare("insert into decision_areas (decision_id, area_id) values (?, ?)");
+  const area = db.prepare("insert into decision_areas (decision_id, area_id) values (?, ?)");
   const link = db.prepare("insert into decision_links (from_id, kind, to_ref) values (?, ?, ?)");
-  const text = db.prepare("insert into decision_text (rowid, title_terms, summary_terms, rationale_terms, hint_terms) values (?, ?, ?, ?, ?)");
+  const decisionTag = db.prepare("insert into decision_tags (decision_id, tag) values (?, ?)");
+  const text = db.prepare("insert into decision_text (rowid, title_terms, summary_terms, rationale_terms, tag_terms, hint_terms) values (?, ?, ?, ?, ?, ?)");
   for (const d of rows) {
     rowid += 1;
     const hash = d.rowHash ?? null;
     const bucket = bucketCount === undefined ? null : bucketOf(d.id, bucketCount);
     if (d.status === "decided") {
       const hints = storedHints(d.searchHints);
+      // GH-1139: an older deployment sends no Tags, which is an empty list.
+      const tags = d.tags ?? [];
       decision.run(rowid, d.id, d.ref, refNo(d.ref), d.type, d.status, d.title, d.summary, flag(d.summaryTruncated), d.rationale, flag(d.rationaleTruncated), d.effectiveDate, d.reviewAt, flag(d.reviewOpen), d.revisionNo, null, flag(Boolean(d.alwaysInContext)), hash, bucket);
       if (hints !== null) storeHints.run(rowid, hints);
-      for (const a of d.areaIds) tag.run(d.id, a);
+      for (const a of d.areaIds) area.run(d.id, a);
+      for (const t of tags) decisionTag.run(d.id, t);
       for (const ref of d.dependsOn) link.run(d.id, "depends_on", ref);
       for (const ref of d.departsFrom) link.run(d.id, "departs_from", ref);
-      const fields = rowFields(true, d.title, d.summary, d.rationale);
+      // GH-1139: a Tag's words are own text, in the FTS5 column and in the vocabulary's own_rows alike.
+      const fields = rowFields(true, d.title, d.summary, d.rationale, tags);
       const hinted = hintWords(hints);
-      text.run(rowid, stems(fields[0]), stems(fields[1]), stems(fields[2]), stems(hinted));
+      text.run(rowid, stems(fields[0]), stems(fields[1]), stems(fields[2]), stems(fields[3]), stems(hinted));
       countWords(vocabulary, fields, true, 1, [hinted]);
     } else {
       decision.run(rowid, d.id, d.ref, refNo(d.ref), d.type, d.status, d.title, null, 0, null, 0, null, null, 0, null, d.supersededByRef, 0, hash, bucket);
@@ -384,16 +395,21 @@ function applyRows(db: Db, page: CliDeltaPage, meta: Pick<CopyMeta, "cliVersion"
   db.exec("begin");
   const old = db.prepare("select d.rowid, d.id, d.row_hash, d.status, d.title, d.summary, d.rationale, h.search_hints from decisions d left join decision_hints h on h.rowid = d.rowid where d.bucket in (select value from json_each(?))").all(buckets) as OldRow[];
   const vocabulary = new Map<string, { stem: string; own: number; known: number }>();
+  const oldTagRows = db.prepare("select tag from decision_tags where decision_id = ? order by tag");
+  const dropDecisionTags = db.prepare("delete from decision_tags where decision_id = ?");
   const dropText = db.prepare("delete from decision_text where rowid = ?");
   const dropHints = db.prepare("delete from decision_hints where rowid = ?");
-  const dropTags = db.prepare("delete from decision_areas where decision_id = ?");
+  const dropAreas = db.prepare("delete from decision_areas where decision_id = ?");
   const dropLinks = db.prepare("delete from decision_links where from_id = ?");
   const dropRow = db.prepare("delete from decisions where id = ?");
   for (const r of old) {
-    countWords(vocabulary, rowFields(r.status === "decided", r.title, r.summary, r.rationale), r.status === "decided", -1, [hintWords(r.search_hints)]);
+    // GH-1139: a replaced row's Tags are read before they are dropped, so their words leave the vocabulary with the rest.
+    const oldTags = (oldTagRows.all(r.id) as { tag: string }[]).map((t) => t.tag);
+    countWords(vocabulary, rowFields(r.status === "decided", r.title, r.summary, r.rationale, oldTags), r.status === "decided", -1, [hintWords(r.search_hints)]);
     dropText.run(r.rowid);
     dropHints.run(r.rowid);
-    dropTags.run(r.id);
+    dropDecisionTags.run(r.id);
+    dropAreas.run(r.id);
     dropLinks.run(r.id);
     dropRow.run(r.id);
   }
@@ -653,6 +669,11 @@ export function decisionsByRefs(copy: LocalCopy, refs: string[]): Map<string, Co
 export function departsFromRefs(copy: LocalCopy, decisionId: string): string[] {
   const rows = copy.db.prepare("select to_ref from decision_links where from_id = ? and kind = 'departs_from'").all(decisionId) as { to_ref: string }[];
   return rows.map((r) => r.to_ref).sort(compareRefs);
+}
+
+/** GH-1139: one decision's Tags in the local copy, sorted. */
+export function tagsOf(copy: LocalCopy, decisionId: string): string[] {
+  return (copy.db.prepare("select tag from decision_tags where decision_id = ? order by tag").all(decisionId) as { tag: string }[]).map((r) => r.tag);
 }
 
 /** The names of a decision's Areas that are in the copy's `areas` table, in name order (settled detail 16). */

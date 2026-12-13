@@ -302,8 +302,15 @@ export function C29_NO_AREAS(ref: Value, type: Value, title: Value): string {
   return `${clean(ref)}  ${clean(type)}  ${clean(title)}`;
 }
 
+/** GH-1139: C-29's Tags suffix, printed only when a result carries any. */
+export function C29_TAGS(tags: Value): string {
+  return `Tags: ${clean(tags)}`;
+}
+
 export const C30 = "No decisions in your local copy match those words.";
-export const C30_NO_WORDS = "Give the words to search for. For example: precedent search backup retention";
+/** GH-1139: what `precedent search --tag` prints when nothing carries the Tags. */
+export const C30_TAGS = "No decisions in your local copy carry those Tags.";
+export const C30_NO_WORDS = "Give the words to search for, or a --tag. For example: precedent search backup retention";
 
 /** C-71's part for one corrected word (GH-911, direction 5.1). */
 export function C71_ITEM(searched: Value, typed: Value): string {
@@ -337,6 +344,8 @@ export function C32_FIELD(label: Value, value: Value): string {
 export const C32_TYPE = "Type";
 export const C32_STATUS = "Status";
 export const C32_AREAS = "Areas";
+/** GH-1139: a decision's Tags, on the `show` line after Areas, only when it holds any. */
+export const C32_TAGS = "Tags";
 export const C32_EFFECTIVE = "Effective";
 export const C32_REVIEW = "Review";
 /** The review label for a Type whose review date is an end date. */
@@ -968,17 +977,19 @@ check it still points at this deployment.
 
   --verify   Read each recorded connection once, and report whether it is current`;
 
-export const HELP_SEARCH = `Usage: precedent search <words> [--all] [--json]
+export const HELP_SEARCH = `Usage: precedent search <words> [--all] [--json] [--tag <tag>]
 
 Searches the decisions in your local copy that apply to this repository by keyword. A word that
 is in no decision is searched as the closest word that is. Results are search matches, not a
-verdict.
+verdict. With --tag, only the decisions carrying every Tag you repeat it with; with no words, it
+lists those decisions by reference.
 
-  --all   Search every decision you can see, not only this repository's`;
+  --all          Search every decision you can see, not only this repository's
+  --tag <tag>    Only decisions carrying this Tag. Repeat it to require several`;
 
 export const HELP_SHOW = `Usage: precedent show <ref> [--json]
 
-Prints one decision from your local copy: its Type, Areas, title, summary and rationale.
+Prints one decision from your local copy: its Type, Areas, Tags, title, summary and rationale.
 For example: precedent show AR-097`;
 
 export const HELP_CHECK = `Usage: precedent check [--staged] [--base <ref>] [--json]

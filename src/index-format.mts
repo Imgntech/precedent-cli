@@ -27,6 +27,14 @@ export const SEARCH_HINTS_ITEMS = 37;
 export const SEARCH_HINTS_CHARS = 800;
 export const SEARCH_HINT_LENGTH = 100;
 export const SEARCH_HINT_PATTERN = /^[a-z0-9 ._/'?,-]+$/;
+/**
+ * GH-1139: how many Tags a decided row may carry, how long each may be, and what each looks like. Parity:
+ * CLI_INDEX_TAGS_MAX, CLI_INDEX_TAG_MAX_LENGTH and CLI_INDEX_TAG_PATTERN in src/lib/cli-index-etag.ts, which are the
+ * service's DECISION_TAGS_MAX, DECISION_TAG_MAX_LENGTH and DECISION_TAG_PATTERN (src/lib/tags.ts).
+ */
+export const TAGS_MAX = 10;
+export const TAG_MAX_LENGTH = 40;
+export const TAG_PATTERN = /^[a-z0-9](?:[a-z0-9._-]{0,38}[a-z0-9])?$/;
 
 /**
  * The decision Types a page may carry. The union is derived from this list, so the validator and the types cannot
@@ -88,6 +96,12 @@ export type CliDecided = {
    * deployment sends none; read a missing key as false.
    */
   alwaysInContext?: boolean;
+  /**
+   * GH-1139: the decision's Tags, sorted and distinct, at most TAGS_MAX of at most TAG_MAX_LENGTH matching TAG_PATTERN.
+   * Sent before rowHash, so a Tag edit on the server changes the row's hash and a delta sync ships it. An older
+   * deployment sends none; read a missing key as [].
+   */
+  tags?: string[];
   /** GH-912: rowHash of the row, its last key. An older deployment sends none. */
   rowHash?: string;
 };
@@ -230,6 +244,20 @@ function searchHints(value: unknown, path: string) {
   if (sum > SEARCH_HINTS_CHARS) fail(path);
 }
 
+/**
+ * GH-1139: a decided row's Tags: at most TAGS_MAX, each 1 to TAG_MAX_LENGTH matching TAG_PATTERN, distinct and in
+ * ascending order as the server sends them. The local copy's primary key is (decision_id, tag), so a duplicate would
+ * fail the write rather than the read; nothing is added to or copied from the row, whose rowHash covers it as received.
+ */
+function tags(value: unknown, path: string) {
+  let previous: string | null = null;
+  array(value, path, TAGS_MAX).forEach((item, j) => {
+    const tag = string(item, `${path}[${j}]`, { min: 1, max: TAG_MAX_LENGTH });
+    if (!TAG_PATTERN.test(tag) || (previous !== null && tag <= previous)) fail(`${path}[${j}]`);
+    previous = tag;
+  });
+}
+
 function area(value: unknown, path: string) {
   const a = object(value, path);
   uuid(a.id, `${path}.id`);
@@ -287,6 +315,8 @@ function decision(value: unknown, path: string, hashed: boolean) {
   // Before hashOf, so a row with wrong hints fails here whether or not its rowHash matches (settled detail 5).
   if (d.searchHints !== undefined) searchHints(d.searchHints, `${path}.searchHints`);
   if (d.alwaysInContext !== undefined) boolean(d.alwaysInContext, `${path}.alwaysInContext`);
+  // GH-1139: a row with a wrong Tag fails here too, whether or not its rowHash matches.
+  if (d.tags !== undefined) tags(d.tags, `${path}.tags`);
   if (hashed) hashOf(d, path, true);
 }
 
