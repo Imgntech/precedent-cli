@@ -18,8 +18,8 @@ export type ProjectFileCheck = { ok: true; file: ProjectFile } | { ok: false; pa
 
 /** Zod's uuid: version digit 1 to 8, variant 8, 9, a or b, or the nil or max UUID (SERVER_UUID in the Action). */
 const SERVER_UUID = /^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/;
-/** PROJECT_CHECK_AREA_LIMIT in src/lib/schemas.ts. */
-const CHECK_AREA_LIMIT = 3;
+/** PROJECT_CHECK_AREA_LIMIT in src/lib/schemas.ts. GH-1149: ten, up from three. */
+const CHECK_AREA_LIMIT = 10;
 const PATHS_LIMIT = 50;
 const GLOB_LIMIT = 200;
 
